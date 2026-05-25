@@ -175,7 +175,7 @@ API documentation
    libcrypto-auth-encryption
    libcrypto-blockcipher
    libcrypto-hash
-   libcrypto-signature
+   libcrypto-asymmetric
    libcrypto-unauth-encryption
    libcrypto-utils
    libcrypto-zeroization
