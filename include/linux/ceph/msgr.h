@@ -41,7 +41,12 @@
 	(((x) & (CEPH_MSGR2_FEATUREMASK_##name)) == (CEPH_MSGR2_FEATUREMASK_##name))
 
 DEFINE_MSGR2_FEATURE( 0, 1, REVISION_1)   // msgr2.1
+DEFINE_MSGR2_FEATURE(2, 1, KEY_SHARE)     // ephemeral key exchange (PFS)
 
+/*
+ * KEY_SHARE is advertised only if the ms_pfs option enables it, see
+ * prepare_banner().
+ */
 #define CEPH_MSGR2_SUPPORTED_FEATURES (CEPH_MSGR2_FEATURE_REVISION_1)
 
 #define CEPH_MSGR2_REQUIRED_FEATURES  (CEPH_MSGR2_FEATURE_REVISION_1)

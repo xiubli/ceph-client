@@ -44,6 +44,13 @@
 #define ceph_test_opt(client, opt) \
 	(!!((client)->options->flags & CEPH_OPT_##opt))
 
+/* ms_pfs: forward secrecy for secure msgr2 connections */
+enum {
+	CEPH_MS_PFS_OFF,
+	CEPH_MS_PFS_PREFER,	/* if the server supports it */
+	CEPH_MS_PFS_REQUIRE,	/* refuse secure connections without it */
+};
+
 struct ceph_options {
 	int flags;
 	struct ceph_fsid fsid;
@@ -54,6 +61,7 @@ struct ceph_options {
 	unsigned long osd_request_timeout;	/* jiffies */
 	u32 read_from_replica;  /* CEPH_OSD_FLAG_BALANCE/LOCALIZE_READS */
 	int con_modes[CEPH_MAX_CON_MODES];  /* CEPH_CON_MODE_* */
+	int ms_pfs;  /* CEPH_MS_PFS_* */
 
 	/*
 	 * any type that can't be simply compared or doesn't need

@@ -365,6 +365,10 @@ struct ceph_connection_v1_info {
 };
 
 #define CEPH_CRC_LEN			4
+#define CEPH_KEX_KEY_LEN		32  /* X25519 */
+#define CEPH_KEX_GROUP_X25519		1
+#define CEPH_KEX_SHARE_LEN		(2 + CEPH_KEX_KEY_LEN)
+
 #define CEPH_GCM128_KEY_LEN		16
 #define CEPH_GCM256_KEY_LEN		32
 #define CEPH_GCM_IV_LEN			sizeof(struct ceph_gcm_nonce)
@@ -433,6 +437,12 @@ struct ceph_connection_v2_info {
 	int out_enc_i;
 
 	int con_mode;  /* CEPH_CON_MODE_* */
+
+	u64 peer_features;  /* CEPH_MSGR2_FEATURE_* from the server banner */
+	/* ephemeral X25519 key pair for forward secrecy */
+	u8 kex_secret[CEPH_KEX_KEY_LEN];
+	u8 kex_public[CEPH_KEX_KEY_LEN];
+	bool kex_set;
 
 	void *conn_bufs[16];
 	int conn_buf_cnt;

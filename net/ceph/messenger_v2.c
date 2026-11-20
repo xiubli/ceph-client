@@ -8,6 +8,7 @@
 #include <linux/ceph/ceph_debug.h>
 
 #include <crypto/aead.h>
+#include <crypto/curve25519.h>
 #include <crypto/sha2.h>
 #include <crypto/utils.h>
 #include <linux/bvec.h>
@@ -379,6 +380,218 @@ static bool con_secure(struct ceph_connection *con)
 {
 	return con->v2.con_mode == CEPH_CON_MODE_SECURE ||
 	       con->v2.con_mode == CEPH_CON_MODE_SECURE_AES256;
+}
+
+static int con_ms_pfs(struct ceph_connection *con)
+{
+	return from_msgr(con->msgr)->options->ms_pfs;
+}
+
+/*
+ * Both sides advertised CEPH_MSGR2_FEATURE_KEY_SHARE, so AUTH_REQUEST
+ * and AUTH_DONE carry a key share field (possibly empty).
+ */
+static bool con_key_share(struct ceph_connection *con)
+{
+	return con_ms_pfs(con) != CEPH_MS_PFS_OFF &&
+	       HAVE_MSGR2_FEATURE(con->v2.peer_features, KEY_SHARE);
+}
+
+static void clear_kex(struct ceph_connection *con)
+{
+	memzero_explicit(con->v2.kex_secret, sizeof(con->v2.kex_secret));
+	memzero_explicit(con->v2.kex_public, sizeof(con->v2.kex_public));
+	con->v2.kex_set = false;
+}
+
+static int init_kex(struct ceph_connection *con)
+{
+	if (con->v2.kex_set)
+		return 0;  /* reuse across AUTH_BAD_METHOD retries */
+
+	get_random_bytes(con->v2.kex_secret, sizeof(con->v2.kex_secret));
+	curve25519_clamp_secret(con->v2.kex_secret);
+	if (!curve25519_generate_public(con->v2.kex_public,
+					con->v2.kex_secret)) {
+		clear_kex(con);
+		return -EIO;
+	}
+	con->v2.kex_set = true;
+	return 0;
+}
+
+/* whether the key exchange of this group uses SHA-384, else SHA-256 */
+static bool kex_sha384(struct ceph_connection *con, int group)
+{
+	return con->v2.con_mode == CEPH_CON_MODE_SECURE_AES256;
+}
+
+/*
+ * CatKDF of ETSI TS 103 744 (clause 8.2.3) in its HKDF instantiation,
+ * without a label, of the key exchange shared secret Z and the connection
+ * secret that the auth method delivered, in place:
+ *
+ *   psk     = the first L bytes of con_secret
+ *   info    = "ceph msgr2 key share" || group (u16 little-endian)
+ *   context = H(len(info) || info || len(A) || A || len(B) || B)
+ *   secret  = HKDF-H(salt = L zero bytes, ikm = psk || Z,
+ *                    info = context, con_secret_len)
+ *
+ * len() is a 32-bit big-endian length, A is our (the client's) key share
+ * and B the server's, both without the group id, and H with output
+ * length L is SHA-384 or SHA-256 (see kex_sha384()).
+ */
+static int kex_catkdf(bool sha384, int group, const u8 *z, int z_len,
+		      const u8 *a, int a_len, const u8 *b, int b_len,
+		      u8 *con_secret, int con_secret_len)
+{
+	static const char label[] = "ceph msgr2 key share";
+	static const u8 zeros[SHA384_DIGEST_SIZE];
+	const int hash_len = sha384 ? SHA384_DIGEST_SIZE : SHA256_DIGEST_SIZE;
+	u8 info[sizeof(label) - 1 + 2];
+	const struct {
+		const void *p;
+		int len;
+	} ctx_in[] = {
+		{ info, sizeof(info) },
+		{ a, a_len },
+		{ b, b_len },
+	};
+	union {
+		struct sha256_ctx sha256;
+		struct sha384_ctx sha384;
+	} hctx;
+	union {
+		struct hmac_sha256_ctx sha256;
+		struct hmac_sha384_ctx sha384;
+	} ctx;
+	u8 context[SHA384_DIGEST_SIZE];
+	u8 prk[SHA384_DIGEST_SIZE];
+	u8 t[SHA384_DIGEST_SIZE];
+	__be32 len;
+	int off, n, i;
+	u8 ctr;
+
+	if (con_secret_len < hash_len)
+		return -EINVAL;
+
+	memcpy(info, label, sizeof(label) - 1);
+	put_unaligned_le16(group, info + sizeof(label) - 1);
+
+	/* context: the concatenate-and-hash context function */
+	if (sha384)
+		sha384_init(&hctx.sha384);
+	else
+		sha256_init(&hctx.sha256);
+	for (i = 0; i < ARRAY_SIZE(ctx_in); i++) {
+		len = cpu_to_be32(ctx_in[i].len);
+		if (sha384) {
+			sha384_update(&hctx.sha384, (u8 *)&len, sizeof(len));
+			sha384_update(&hctx.sha384, ctx_in[i].p,
+				      ctx_in[i].len);
+		} else {
+			sha256_update(&hctx.sha256, (u8 *)&len, sizeof(len));
+			sha256_update(&hctx.sha256, ctx_in[i].p,
+				      ctx_in[i].len);
+		}
+	}
+	if (sha384)
+		sha384_final(&hctx.sha384, context);
+	else
+		sha256_final(&hctx.sha256, context);
+
+	/* HKDF-Extract with salt = L zero bytes and ikm = psk || Z */
+	if (sha384) {
+		hmac_sha384_init_usingrawkey(&ctx.sha384, zeros, hash_len);
+		hmac_sha384_update(&ctx.sha384, con_secret, hash_len);
+		hmac_sha384_update(&ctx.sha384, z, z_len);
+		hmac_sha384_final(&ctx.sha384, prk);
+	} else {
+		hmac_sha256_init_usingrawkey(&ctx.sha256, zeros, hash_len);
+		hmac_sha256_update(&ctx.sha256, con_secret, hash_len);
+		hmac_sha256_update(&ctx.sha256, z, z_len);
+		hmac_sha256_final(&ctx.sha256, prk);
+	}
+
+	/* HKDF-Expand with info = context */
+	for (off = 0, ctr = 1; off < con_secret_len; ctr++) {
+		const struct {
+			const void *p;
+			int len;
+		} in[] = {
+			{ t, ctr > 1 ? hash_len : 0 },
+			{ context, hash_len },
+			{ &ctr, 1 },
+		};
+
+		if (sha384) {
+			hmac_sha384_init_usingrawkey(&ctx.sha384, prk, hash_len);
+			for (i = 0; i < ARRAY_SIZE(in); i++)
+				hmac_sha384_update(&ctx.sha384, in[i].p,
+						   in[i].len);
+			hmac_sha384_final(&ctx.sha384, t);
+		} else {
+			hmac_sha256_init_usingrawkey(&ctx.sha256, prk, hash_len);
+			for (i = 0; i < ARRAY_SIZE(in); i++)
+				hmac_sha256_update(&ctx.sha256, in[i].p,
+						   in[i].len);
+			hmac_sha256_final(&ctx.sha256, t);
+		}
+
+		n = min(con_secret_len - off, hash_len);
+		memcpy(con_secret + off, t, n);
+		off += n;
+	}
+
+	memzero_explicit(prk, sizeof(prk));
+	memzero_explicit(t, sizeof(t));
+	memzero_explicit(&ctx, sizeof(ctx));
+	return 0;
+}
+
+/*
+ * Mix the X25519 shared secret X25519(a, B) into the connection secret
+ * (see kex_catkdf()).  A is our (the client's) public key, B the server's.
+ * The ephemeral private key and the shared secret are wiped afterwards,
+ * so a later compromise of the CephX keys does not reveal the stream key.
+ */
+static int derive_con_secret(struct ceph_connection *con,
+			     const u8 *share, int share_len,
+			     u8 *con_secret, int con_secret_len)
+{
+	u8 z[CEPH_KEX_KEY_LEN];
+	const u8 *peer;
+	int ret = 0;
+
+	if (!con->v2.kex_set || share_len < 2 ||
+	    get_unaligned_le16(share) != CEPH_KEX_GROUP_X25519) {
+		pr_err("key share of a group not offered\n");
+		ret = -EINVAL;
+		goto out;
+	}
+	if (share_len != CEPH_KEX_SHARE_LEN) {
+		pr_err("bad key share len %d\n", share_len);
+		ret = -EINVAL;
+		goto out;
+	}
+	peer = share + 2;
+
+	/* fails for a low-order peer key (all-zero shared secret) */
+	if (!curve25519(z, con->v2.kex_secret, peer)) {
+		pr_err("bad key share\n");
+		ret = -EINVAL;
+		goto out;
+	}
+
+	ret = kex_catkdf(kex_sha384(con, CEPH_KEX_GROUP_X25519),
+			 CEPH_KEX_GROUP_X25519, z, sizeof(z),
+			 con->v2.kex_public, CEPH_KEX_KEY_LEN,
+			 peer, CEPH_KEX_KEY_LEN, con_secret, con_secret_len);
+
+out:
+	memzero_explicit(z, sizeof(z));
+	clear_kex(con);
+	return ret;
 }
 
 static int front_len(const struct ceph_msg *msg)
@@ -1226,7 +1439,9 @@ static int prepare_banner(struct ceph_connection *con)
 	p = buf;
 	ceph_encode_copy(&p, CEPH_BANNER_V2, CEPH_BANNER_V2_LEN);
 	ceph_encode_16(&p, sizeof(u64) + sizeof(u64));
-	ceph_encode_64(&p, CEPH_MSGR2_SUPPORTED_FEATURES);
+	ceph_encode_64(&p, CEPH_MSGR2_SUPPORTED_FEATURES |
+		       (con_ms_pfs(con) != CEPH_MS_PFS_OFF ?
+			CEPH_MSGR2_FEATURE_KEY_SHARE : 0));
 	ceph_encode_64(&p, CEPH_MSGR2_REQUIRED_FEATURES);
 	WARN_ON(p != buf + buf_len);
 
@@ -1436,6 +1651,7 @@ static int prepare_auth_request(struct ceph_connection *con)
 {
 	void *authorizer, *authorizer_copy;
 	int ctrl_len, authorizer_len;
+	int share_len, tail_len;
 	void *buf;
 	int ret;
 
@@ -1460,14 +1676,53 @@ static int prepare_auth_request(struct ceph_connection *con)
 	if (ret)
 		return ret;
 
-	authorizer_copy = alloc_conn_buf(con, authorizer_len);
+	/*
+	 * With KEY_SHARE the frame ends with a list of key shares after the
+	 * auth payload, one per group we offer: our X25519 public key if we
+	 * may use a secure mode, otherwise none.
+	 */
+	share_len = 0;
+	if (con_key_share(con)) {
+		const int *modes = from_msgr(con->msgr)->options->con_modes;
+		bool want = false;
+		int i;
+
+		for (i = 0; i < CEPH_MAX_CON_MODES; i++) {
+			if (modes[i] == CEPH_CON_MODE_SECURE ||
+			    modes[i] == CEPH_CON_MODE_SECURE_AES256)
+				want = true;
+		}
+		if (want) {
+			ret = init_kex(con);
+			if (ret)
+				return ret;
+			share_len = CEPH_KEX_SHARE_LEN;
+		}
+		tail_len = 4 + (share_len ? 4 + share_len : 0);
+	} else {
+		tail_len = 0;
+	}
+
+	authorizer_copy = alloc_conn_buf(con, authorizer_len + tail_len);
 	if (!authorizer_copy)
 		return -ENOMEM;
 
 	memcpy(authorizer_copy, authorizer, authorizer_len);
+	if (tail_len) {
+		void *p = authorizer_copy + authorizer_len;
+
+		ceph_encode_32(&p, share_len ? 1 : 0);
+		if (share_len) {
+			ceph_encode_32(&p, share_len);
+			ceph_encode_16(&p, CEPH_KEX_GROUP_X25519);
+			ceph_encode_copy(&p, con->v2.kex_public,
+					 CEPH_KEX_KEY_LEN);
+		}
+	}
 
 	return __prepare_control(con, FRAME_TAG_AUTH_REQUEST, buf, ctrl_len,
-				 authorizer_copy, authorizer_len, true);
+				 authorizer_copy, authorizer_len + tail_len,
+				 true);
 }
 
 static int prepare_auth_request_more(struct ceph_connection *con,
@@ -2287,6 +2542,7 @@ static int process_banner_payload(struct ceph_connection *con)
 
 	dout("%s con %p server_feat 0x%llx server_req_feat 0x%llx\n",
 	     __func__, con, server_feat, server_req_feat);
+	con->v2.peer_features = server_feat;
 
 	if (req_feat & ~server_feat) {
 		pr_err("msgr2 feature set mismatch: my required > server's supported 0x%llx, need 0x%llx\n",
@@ -2498,7 +2754,8 @@ static int process_auth_done(struct ceph_connection *con, void *p, void *end)
 	u8 con_secret_buf[CEPH_MAX_CON_SECRET_LEN + 16];
 	u8 *con_secret = PTR_ALIGN(&con_secret_buf[0], 16);
 	int session_key_len, con_secret_len;
-	int payload_len;
+	int payload_len, share_len = 0;
+	void *payload, *share = NULL;
 	u64 global_id;
 	int ret;
 
@@ -2514,14 +2771,23 @@ static int process_auth_done(struct ceph_connection *con, void *p, void *end)
 
 	ceph_decode_32_safe(&p, end, payload_len, bad);
 	ceph_decode_need(&p, end, payload_len, bad);
+	payload = p;
+	p += payload_len;
 
-	dout("%s con %p global_id %llu con_mode %d payload_len %d\n",
-	     __func__, con, global_id, con->v2.con_mode, payload_len);
+	if (con_key_share(con)) {
+		ceph_decode_32_safe(&p, end, share_len, bad);
+		ceph_decode_need(&p, end, share_len, bad);
+		share = p;
+	}
+
+	dout("%s con %p global_id %llu con_mode %d payload_len %d share_len %d\n",
+	     __func__, con, global_id, con->v2.con_mode, payload_len,
+	     share_len);
 
 	mutex_unlock(&con->mutex);
 	session_key_len = 0;
 	con_secret_len = 0;
-	ret = con->ops->handle_auth_done(con, global_id, p, payload_len,
+	ret = con->ops->handle_auth_done(con, global_id, payload, payload_len,
 					 session_key, &session_key_len,
 					 con_secret, &con_secret_len);
 	mutex_lock(&con->mutex);
@@ -2535,6 +2801,27 @@ static int process_auth_done(struct ceph_connection *con, void *p, void *end)
 	dout("%s con %p handle_auth_done ret %d\n", __func__, con, ret);
 	if (ret)
 		goto out;
+
+	if (con_secure(con) && share_len) {
+		ret = derive_con_secret(con, share, share_len, con_secret,
+					con_secret_len);
+		if (ret)
+			goto out;
+		dout("%s con %p stream key mixed with X25519\n", __func__, con);
+	} else if (con_secure(con) &&
+		   con_ms_pfs(con) == CEPH_MS_PFS_REQUIRE) {
+		pr_err("%s%lld %s did not do the key exchange (ms_pfs=require)\n",
+		       ENTITY_NAME(con->peer_name),
+		       ceph_pr_addr(&con->peer_addr));
+		con->error_msg = "no forward secrecy";
+		ret = -EPERM;
+		goto out;
+	} else if (share_len) {
+		con->error_msg = "protocol error, key share in crc mode";
+		ret = -EINVAL;
+		goto out;
+	}
+	clear_kex(con);
 
 	ret = setup_crypto(con, session_key, session_key_len, con_secret,
 			   con_secret_len);
@@ -4033,6 +4320,8 @@ void ceph_con_v2_reset_protocol(struct ceph_connection *con)
 	}
 
 	con->v2.con_mode = CEPH_CON_MODE_UNKNOWN;
+	con->v2.peer_features = 0;
+	clear_kex(con);
 	memzero_explicit(&con->v2.in_gcm_nonce, CEPH_GCM_IV_LEN);
 	memzero_explicit(&con->v2.out_gcm_nonce, CEPH_GCM_IV_LEN);
 

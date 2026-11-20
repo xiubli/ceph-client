@@ -247,6 +247,7 @@ enum {
 	Opt_crush_location,
 	Opt_read_from_replica,
 	Opt_ms_mode,
+	Opt_ms_pfs,
 	/* string args above */
 	Opt_share,
 	Opt_crc,
@@ -291,6 +292,13 @@ static const struct constant_table ceph_param_ms_mode[] = {
 	{}
 };
 
+static const struct constant_table ceph_param_ms_pfs[] = {
+	{"off",		CEPH_MS_PFS_OFF},
+	{"prefer",	CEPH_MS_PFS_PREFER},
+	{"require",	CEPH_MS_PFS_REQUIRE},
+	{}
+};
+
 /* connection modes of each ms_mode, in order of preference */
 static const int ceph_ms_mode_con_modes[][CEPH_MAX_CON_MODES] = {
 	[Opt_ms_mode_legacy]		= { CEPH_CON_MODE_UNKNOWN },
@@ -326,6 +334,8 @@ static const struct fs_parameter_spec ceph_parameters[] = {
 	fsparam_flag	("rxbounce",			Opt_rxbounce),
 	fsparam_enum	("ms_mode",			Opt_ms_mode,
 			 ceph_param_ms_mode),
+	fsparam_enum	("ms_pfs",			Opt_ms_pfs,
+			 ceph_param_ms_pfs),
 	fsparam_string	("secret",			Opt_secret),
 	fsparam_flag_no ("share",			Opt_share),
 	fsparam_flag_no ("tcp_nodelay",			Opt_tcp_nodelay),
@@ -524,6 +534,9 @@ int ceph_parse_param(struct fs_parameter *param, struct ceph_options *opt,
 		memcpy(opt->con_modes, ceph_ms_mode_con_modes[result.uint_32],
 		       sizeof(opt->con_modes));
 		break;
+	case Opt_ms_pfs:
+		opt->ms_pfs = result.uint_32;
+		break;
 
 	case Opt_osdkeepalivetimeout:
 		/* 0 isn't well defined right now, reject it */
@@ -649,6 +662,10 @@ int ceph_print_client_options(struct seq_file *m, struct ceph_client *client,
 			}
 		}
 	}
+	if (opt->ms_pfs == CEPH_MS_PFS_PREFER)
+		seq_puts(m, "ms_pfs=prefer,");
+	else if (opt->ms_pfs == CEPH_MS_PFS_REQUIRE)
+		seq_puts(m, "ms_pfs=require,");
 
 	if (opt->flags & CEPH_OPT_FSID)
 		seq_printf(m, "fsid=%pU,", &opt->fsid);
