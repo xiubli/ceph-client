@@ -365,7 +365,8 @@ struct ceph_connection_v1_info {
 };
 
 #define CEPH_CRC_LEN			4
-#define CEPH_GCM_KEY_LEN		16
+#define CEPH_GCM128_KEY_LEN		16
+#define CEPH_GCM256_KEY_LEN		32
 #define CEPH_GCM_IV_LEN			sizeof(struct ceph_gcm_nonce)
 #define CEPH_GCM_BLOCK_LEN		16
 #define CEPH_GCM_TAG_LEN		16

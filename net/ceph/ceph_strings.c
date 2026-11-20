@@ -41,6 +41,8 @@ const char *ceph_con_mode_name(int mode)
 		return "crc";
 	case CEPH_CON_MODE_SECURE:
 		return "secure";
+	case CEPH_CON_MODE_SECURE_AES256:
+		return "secure-aes256";
 	default:
 		return "???";
 	}

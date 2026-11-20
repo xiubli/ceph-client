@@ -275,7 +275,9 @@ enum ceph_ms_mode {
 	Opt_ms_mode_crc,
 	Opt_ms_mode_secure,
 	Opt_ms_mode_prefer_crc,
-	Opt_ms_mode_prefer_secure
+	Opt_ms_mode_prefer_secure,
+	Opt_ms_mode_secure_aes256,
+	Opt_ms_mode_prefer_secure_aes256,
 };
 
 static const struct constant_table ceph_param_ms_mode[] = {
@@ -284,6 +286,8 @@ static const struct constant_table ceph_param_ms_mode[] = {
 	{"secure",		Opt_ms_mode_secure},
 	{"prefer-crc",		Opt_ms_mode_prefer_crc},
 	{"prefer-secure",	Opt_ms_mode_prefer_secure},
+	{"secure-aes256",	Opt_ms_mode_secure_aes256},
+	{"prefer-secure-aes256", Opt_ms_mode_prefer_secure_aes256},
 	{}
 };
 
@@ -296,6 +300,10 @@ static const int ceph_ms_mode_con_modes[][CEPH_MAX_CON_MODES] = {
 					    CEPH_CON_MODE_SECURE },
 	[Opt_ms_mode_prefer_secure]	= { CEPH_CON_MODE_SECURE,
 					    CEPH_CON_MODE_CRC },
+	[Opt_ms_mode_secure_aes256]	= { CEPH_CON_MODE_SECURE_AES256 },
+	[Opt_ms_mode_prefer_secure_aes256] = { CEPH_CON_MODE_SECURE_AES256,
+					       CEPH_CON_MODE_SECURE,
+					       CEPH_CON_MODE_CRC },
 };
 
 static const struct fs_parameter_spec ceph_parameters[] = {

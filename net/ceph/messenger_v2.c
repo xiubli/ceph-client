@@ -374,9 +374,11 @@ static void clear_out_sign_kvecs(struct ceph_connection *con)
 	con->v2.out_sign_kvec_cnt = 0;
 }
 
+/* true for every mode that encrypts the stream, whatever the key size */
 static bool con_secure(struct ceph_connection *con)
 {
-	return con->v2.con_mode == CEPH_CON_MODE_SECURE;
+	return con->v2.con_mode == CEPH_CON_MODE_SECURE ||
+	       con->v2.con_mode == CEPH_CON_MODE_SECURE_AES256;
 }
 
 static int front_len(const struct ceph_msg *msg)
@@ -734,6 +736,7 @@ static int setup_crypto(struct ceph_connection *con,
 			const u8 *con_secret, int con_secret_len)
 {
 	unsigned int noio_flag;
+	int key_len;
 	int ret;
 
 	dout("%s con %p con_mode %d session_key_len %d con_secret_len %d\n",
@@ -741,8 +744,17 @@ static int setup_crypto(struct ceph_connection *con,
 	lockdep_assert_held(&con->mutex);
 	WARN_ON(con->v2.hmac_key_set || con->v2.gcm_tfm || con->v2.gcm_req);
 
-	if (con->v2.con_mode != CEPH_CON_MODE_CRC &&
-	    con->v2.con_mode != CEPH_CON_MODE_SECURE) {
+	switch (con->v2.con_mode) {
+	case CEPH_CON_MODE_CRC:
+		key_len = 0;
+		break;
+	case CEPH_CON_MODE_SECURE:
+		key_len = CEPH_GCM128_KEY_LEN;
+		break;
+	case CEPH_CON_MODE_SECURE_AES256:
+		key_len = CEPH_GCM256_KEY_LEN;
+		break;
+	default:
 		pr_err("bad con_mode %d\n", con->v2.con_mode);
 		return -EINVAL;
 	}
@@ -764,7 +776,8 @@ static int setup_crypto(struct ceph_connection *con,
 		return 0;  /* auth_x, plain mode */
 	}
 
-	if (con_secret_len < CEPH_GCM_KEY_LEN + 2 * CEPH_GCM_IV_LEN) {
+	/* key || in nonce || out nonce */
+	if (con_secret_len < key_len + 2 * CEPH_GCM_IV_LEN) {
 		pr_err("con_secret too small %d\n", con_secret_len);
 		return -EINVAL;
 	}
@@ -781,7 +794,7 @@ static int setup_crypto(struct ceph_connection *con,
 
 	WARN_ON((unsigned long)con_secret &
 		crypto_aead_alignmask(con->v2.gcm_tfm));
-	ret = crypto_aead_setkey(con->v2.gcm_tfm, con_secret, CEPH_GCM_KEY_LEN);
+	ret = crypto_aead_setkey(con->v2.gcm_tfm, con_secret, key_len);
 	if (ret) {
 		pr_err("failed to set gcm key: %d\n", ret);
 		return ret;
@@ -804,10 +817,8 @@ static int setup_crypto(struct ceph_connection *con,
 	aead_request_set_callback(con->v2.gcm_req, CRYPTO_TFM_REQ_MAY_BACKLOG,
 				  crypto_req_done, &con->v2.gcm_wait);
 
-	memcpy(&con->v2.in_gcm_nonce, con_secret + CEPH_GCM_KEY_LEN,
-	       CEPH_GCM_IV_LEN);
-	memcpy(&con->v2.out_gcm_nonce,
-	       con_secret + CEPH_GCM_KEY_LEN + CEPH_GCM_IV_LEN,
+	memcpy(&con->v2.in_gcm_nonce, con_secret + key_len, CEPH_GCM_IV_LEN);
+	memcpy(&con->v2.out_gcm_nonce, con_secret + key_len + CEPH_GCM_IV_LEN,
 	       CEPH_GCM_IV_LEN);
 	return 0;  /* auth_x, secure mode */
 }

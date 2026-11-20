@@ -108,6 +108,7 @@ struct ceph_dir_layout {
 #define CEPH_CON_MODE_UNKNOWN	0x0
 #define CEPH_CON_MODE_CRC	0x1
 #define CEPH_CON_MODE_SECURE	0x2
+#define CEPH_CON_MODE_SECURE_AES256	0x3
 
 #define CEPH_AUTH_UID_DEFAULT ((__u64) -1)
 
