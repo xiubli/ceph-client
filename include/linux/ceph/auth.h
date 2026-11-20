@@ -6,6 +6,12 @@
 #include <linux/ceph/buffer.h>
 
 /*
+ * Connection modes in order of preference.  Unused slots at the end
+ * are CEPH_CON_MODE_UNKNOWN.
+ */
+#define CEPH_MAX_CON_MODES	3
+
+/*
  * Abstract interface for communicating with the authenticate module.
  * There is some handshake that takes place between us and the monitor
  * to acquire the necessary keys.  These are used to generate an
@@ -98,8 +104,7 @@ struct ceph_auth_client {
 	const struct ceph_crypto_key *key;     /* our secret key */
 	unsigned want_keys;     /* which services we want */
 
-	int preferred_mode;	/* CEPH_CON_MODE_* */
-	int fallback_mode;	/* ditto */
+	int con_modes[CEPH_MAX_CON_MODES];  /* CEPH_CON_MODE_* */
 
 	struct mutex mutex;
 };
@@ -127,7 +132,7 @@ extern int ceph_auth_is_authenticated(struct ceph_auth_client *ac);
 int __ceph_auth_get_authorizer(struct ceph_auth_client *ac,
 			       struct ceph_auth_handshake *auth,
 			       int peer_type, bool force_new,
-			       int *proto, int *pref_mode, int *fallb_mode);
+			       int *proto, int *con_modes);
 void ceph_auth_destroy_authorizer(struct ceph_authorizer *a);
 int ceph_auth_add_authorizer_challenge(struct ceph_auth_client *ac,
 				       struct ceph_authorizer *a,

@@ -287,6 +287,17 @@ static const struct constant_table ceph_param_ms_mode[] = {
 	{}
 };
 
+/* connection modes of each ms_mode, in order of preference */
+static const int ceph_ms_mode_con_modes[][CEPH_MAX_CON_MODES] = {
+	[Opt_ms_mode_legacy]		= { CEPH_CON_MODE_UNKNOWN },
+	[Opt_ms_mode_crc]		= { CEPH_CON_MODE_CRC },
+	[Opt_ms_mode_secure]		= { CEPH_CON_MODE_SECURE },
+	[Opt_ms_mode_prefer_crc]	= { CEPH_CON_MODE_CRC,
+					    CEPH_CON_MODE_SECURE },
+	[Opt_ms_mode_prefer_secure]	= { CEPH_CON_MODE_SECURE,
+					    CEPH_CON_MODE_CRC },
+};
+
 static const struct fs_parameter_spec ceph_parameters[] = {
 	fsparam_flag	("abort_on_full",		Opt_abort_on_full),
 	__fsparam	(NULL, "cephx_require_signatures", Opt_cephx_require_signatures,
@@ -329,8 +340,8 @@ struct ceph_options *ceph_alloc_options(void)
 	opt->osd_idle_ttl = CEPH_OSD_IDLE_TTL_DEFAULT;
 	opt->osd_request_timeout = CEPH_OSD_REQUEST_TIMEOUT_DEFAULT;
 	opt->read_from_replica = CEPH_READ_FROM_REPLICA_DEFAULT;
-	opt->con_modes[0] = CEPH_CON_MODE_UNKNOWN;
-	opt->con_modes[1] = CEPH_CON_MODE_UNKNOWN;
+	memcpy(opt->con_modes, ceph_ms_mode_con_modes[Opt_ms_mode_legacy],
+	       sizeof(opt->con_modes));
 	return opt;
 }
 EXPORT_SYMBOL(ceph_alloc_options);
@@ -500,30 +511,10 @@ int ceph_parse_param(struct fs_parameter *param, struct ceph_options *opt,
 		}
 		break;
 	case Opt_ms_mode:
-		switch (result.uint_32) {
-		case Opt_ms_mode_legacy:
-			opt->con_modes[0] = CEPH_CON_MODE_UNKNOWN;
-			opt->con_modes[1] = CEPH_CON_MODE_UNKNOWN;
-			break;
-		case Opt_ms_mode_crc:
-			opt->con_modes[0] = CEPH_CON_MODE_CRC;
-			opt->con_modes[1] = CEPH_CON_MODE_UNKNOWN;
-			break;
-		case Opt_ms_mode_secure:
-			opt->con_modes[0] = CEPH_CON_MODE_SECURE;
-			opt->con_modes[1] = CEPH_CON_MODE_UNKNOWN;
-			break;
-		case Opt_ms_mode_prefer_crc:
-			opt->con_modes[0] = CEPH_CON_MODE_CRC;
-			opt->con_modes[1] = CEPH_CON_MODE_SECURE;
-			break;
-		case Opt_ms_mode_prefer_secure:
-			opt->con_modes[0] = CEPH_CON_MODE_SECURE;
-			opt->con_modes[1] = CEPH_CON_MODE_CRC;
-			break;
-		default:
-			BUG();
-		}
+		if (WARN_ON(result.uint_32 >= ARRAY_SIZE(ceph_ms_mode_con_modes)))
+			return -EINVAL;
+		memcpy(opt->con_modes, ceph_ms_mode_con_modes[result.uint_32],
+		       sizeof(opt->con_modes));
 		break;
 
 	case Opt_osdkeepalivetimeout:
@@ -639,18 +630,15 @@ int ceph_print_client_options(struct seq_file *m, struct ceph_client *client,
 		seq_puts(m, "read_from_replica=localize,");
 	}
 	if (opt->con_modes[0] != CEPH_CON_MODE_UNKNOWN) {
-		if (opt->con_modes[0] == CEPH_CON_MODE_CRC &&
-		    opt->con_modes[1] == CEPH_CON_MODE_UNKNOWN) {
-			seq_puts(m, "ms_mode=crc,");
-		} else if (opt->con_modes[0] == CEPH_CON_MODE_SECURE &&
-			   opt->con_modes[1] == CEPH_CON_MODE_UNKNOWN) {
-			seq_puts(m, "ms_mode=secure,");
-		} else if (opt->con_modes[0] == CEPH_CON_MODE_CRC &&
-			   opt->con_modes[1] == CEPH_CON_MODE_SECURE) {
-			seq_puts(m, "ms_mode=prefer-crc,");
-		} else if (opt->con_modes[0] == CEPH_CON_MODE_SECURE &&
-			   opt->con_modes[1] == CEPH_CON_MODE_CRC) {
-			seq_puts(m, "ms_mode=prefer-secure,");
+		const struct constant_table *t;
+
+		for (t = ceph_param_ms_mode; t->name; t++) {
+			if (!memcmp(opt->con_modes,
+				    ceph_ms_mode_con_modes[t->value],
+				    sizeof(opt->con_modes))) {
+				seq_printf(m, "ms_mode=%s,", t->name);
+				break;
+			}
 		}
 	}
 

@@ -81,11 +81,10 @@ struct ceph_auth_client *ceph_auth_init(const char *name,
 	else
 		ac->name = CEPH_AUTH_NAME_DEFAULT;
 	ac->key = key;
-	ac->preferred_mode = con_modes[0];
-	ac->fallback_mode = con_modes[1];
+	memcpy(ac->con_modes, con_modes, sizeof(ac->con_modes));
 
-	dout("%s name '%s' preferred_mode %d fallback_mode %d\n", __func__,
-	     ac->name, ac->preferred_mode, ac->fallback_mode);
+	dout("%s name '%s' con_modes %d %d %d\n", __func__, ac->name,
+	     ac->con_modes[0], ac->con_modes[1], ac->con_modes[2]);
 	return ac;
 }
 
@@ -327,7 +326,7 @@ EXPORT_SYMBOL(ceph_auth_is_authenticated);
 int __ceph_auth_get_authorizer(struct ceph_auth_client *ac,
 			       struct ceph_auth_handshake *auth,
 			       int peer_type, bool force_new,
-			       int *proto, int *pref_mode, int *fallb_mode)
+			       int *proto, int *con_modes)
 {
 	int ret;
 
@@ -350,10 +349,8 @@ int __ceph_auth_get_authorizer(struct ceph_auth_client *ac,
 		goto out;
 
 	*proto = ac->protocol;
-	if (pref_mode && fallb_mode) {
-		*pref_mode = ac->preferred_mode;
-		*fallb_mode = ac->fallback_mode;
-	}
+	if (con_modes)
+		memcpy(con_modes, ac->con_modes, sizeof(ac->con_modes));
 
 out:
 	mutex_unlock(&ac->mutex);
@@ -426,22 +423,56 @@ static bool contains(const int *arr, int cnt, int val)
 	return false;
 }
 
-static int encode_con_modes(void **p, void *end, int pref_mode, int fallb_mode)
+static int con_modes_cnt(const int *con_modes)
 {
-	WARN_ON(pref_mode == CEPH_CON_MODE_UNKNOWN);
-	if (fallb_mode != CEPH_CON_MODE_UNKNOWN) {
-		ceph_encode_32_safe(p, end, 2, e_range);
-		ceph_encode_32_safe(p, end, pref_mode, e_range);
-		ceph_encode_32_safe(p, end, fallb_mode, e_range);
-	} else {
-		ceph_encode_32_safe(p, end, 1, e_range);
-		ceph_encode_32_safe(p, end, pref_mode, e_range);
+	int i;
+
+	for (i = 0; i < CEPH_MAX_CON_MODES; i++) {
+		if (con_modes[i] == CEPH_CON_MODE_UNKNOWN)
+			break;
 	}
+	return i;
+}
+
+static int encode_con_modes(void **p, void *end, const int *con_modes)
+{
+	int cnt = con_modes_cnt(con_modes);
+	int i;
+
+	WARN_ON(!cnt);
+	ceph_encode_32_safe(p, end, cnt, e_range);
+	for (i = 0; i < cnt; i++)
+		ceph_encode_32_safe(p, end, con_modes[i], e_range);
 
 	return 0;
 
 e_range:
 	return -ERANGE;
+}
+
+/*
+ * Returns true if any of our connection modes is in @allowed_modes,
+ * otherwise logs which modes the peer rejected.
+ */
+static bool con_modes_allowed(struct ceph_auth_client *ac, int peer_type,
+			      const int *allowed_modes, int mode_cnt)
+{
+	int cnt = con_modes_cnt(ac->con_modes);
+	int i;
+
+	for (i = 0; i < cnt; i++) {
+		if (contains(allowed_modes, mode_cnt, ac->con_modes[i]))
+			return true;
+	}
+
+	for (i = 0; i < cnt; i++)
+		pr_err("%s mode '%s' not allowed by %s\n",
+		       i ? "fallback" : "preferred",
+		       ceph_con_mode_name(ac->con_modes[i]),
+		       ceph_entity_type_name(peer_type));
+	if (cnt == 1)
+		pr_err("no fallback mode\n");
+	return false;
 }
 
 /*
@@ -470,7 +501,7 @@ int ceph_auth_get_request(struct ceph_auth_client *ac, void *buf, int buf_len)
 
 	p = buf;
 	ceph_encode_32_safe(&p, end, ac->protocol, e_range);
-	ret = encode_con_modes(&p, end, ac->preferred_mode, ac->fallback_mode);
+	ret = encode_con_modes(&p, end, ac->con_modes);
 	if (ret)
 		goto out;
 
@@ -541,18 +572,9 @@ bool ceph_auth_handle_bad_method(struct ceph_auth_client *ac,
 			       ceph_auth_proto_name(ac->protocol));
 			goto not_allowed;
 		}
-		if (!contains(allowed_modes, mode_cnt, ac->preferred_mode) &&
-		    (ac->fallback_mode == CEPH_CON_MODE_UNKNOWN ||
-		     !contains(allowed_modes, mode_cnt, ac->fallback_mode))) {
-			pr_err("preferred mode '%s' not allowed\n",
-			       ceph_con_mode_name(ac->preferred_mode));
-			if (ac->fallback_mode == CEPH_CON_MODE_UNKNOWN)
-				pr_err("no fallback mode\n");
-			else
-				pr_err("fallback mode '%s' not allowed\n",
-				       ceph_con_mode_name(ac->fallback_mode));
+		if (!con_modes_allowed(ac, CEPH_ENTITY_TYPE_MON,
+				       allowed_modes, mode_cnt))
 			goto not_allowed;
-		}
 	}
 
 	WARN_ON(result == -EOPNOTSUPP || result >= 0);
@@ -572,19 +594,19 @@ int ceph_auth_get_authorizer(struct ceph_auth_client *ac,
 			     int peer_type, void *buf, int *buf_len)
 {
 	void *end = buf + *buf_len;
-	int pref_mode, fallb_mode;
+	int con_modes[CEPH_MAX_CON_MODES];
 	int proto;
 	void *p;
 	int ret;
 
 	ret = __ceph_auth_get_authorizer(ac, auth, peer_type, true, &proto,
-					 &pref_mode, &fallb_mode);
+					 con_modes);
 	if (ret)
 		return ret;
 
 	p = buf;
 	ceph_encode_32_safe(&p, end, proto, e_range);
-	ret = encode_con_modes(&p, end, pref_mode, fallb_mode);
+	ret = encode_con_modes(&p, end, con_modes);
 	if (ret)
 		return ret;
 
@@ -648,20 +670,8 @@ bool ceph_auth_handle_bad_authorizer(struct ceph_auth_client *ac,
 			       ceph_entity_type_name(peer_type));
 			goto not_allowed;
 		}
-		if (!contains(allowed_modes, mode_cnt, ac->preferred_mode) &&
-		    (ac->fallback_mode == CEPH_CON_MODE_UNKNOWN ||
-		     !contains(allowed_modes, mode_cnt, ac->fallback_mode))) {
-			pr_err("preferred mode '%s' not allowed by %s\n",
-			       ceph_con_mode_name(ac->preferred_mode),
-			       ceph_entity_type_name(peer_type));
-			if (ac->fallback_mode == CEPH_CON_MODE_UNKNOWN)
-				pr_err("no fallback mode\n");
-			else
-				pr_err("fallback mode '%s' not allowed by %s\n",
-				       ceph_con_mode_name(ac->fallback_mode),
-				       ceph_entity_type_name(peer_type));
+		if (!con_modes_allowed(ac, peer_type, allowed_modes, mode_cnt))
 			goto not_allowed;
-		}
 	}
 
 	WARN_ON(result == -EOPNOTSUPP || result >= 0);

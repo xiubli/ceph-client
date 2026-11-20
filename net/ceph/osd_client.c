@@ -5760,7 +5760,7 @@ osd_get_authorizer(struct ceph_connection *con, int *proto, int force_new)
 	int ret;
 
 	ret = __ceph_auth_get_authorizer(ac, auth, CEPH_ENTITY_TYPE_OSD,
-					 force_new, proto, NULL, NULL);
+					 force_new, proto, NULL);
 	if (ret)
 		return ERR_PTR(ret);
 
