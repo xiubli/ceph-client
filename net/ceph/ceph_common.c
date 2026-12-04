@@ -306,6 +306,7 @@ static const struct {
 	int group;
 } ceph_kex_group_names[] = {
 	{ "xwing",	CEPH_KEX_GROUP_XWING },
+	{ "mlkem1024",	CEPH_KEX_GROUP_MLKEM1024 },
 	{ "x25519",	CEPH_KEX_GROUP_X25519 },
 };
 
@@ -1002,3 +1003,5 @@ MODULE_AUTHOR("Yehuda Sadeh <yehuda@hq.newdream.net>");
 MODULE_AUTHOR("Patience Warnick <patience@newdream.net>");
 MODULE_DESCRIPTION("Ceph core library");
 MODULE_LICENSE("GPL");
+/* ML-KEM-1024 alone, for the mlkem1024 key exchange group */
+MODULE_IMPORT_NS("CRYPTO_INTERNAL");

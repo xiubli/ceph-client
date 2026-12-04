@@ -9,6 +9,7 @@
 
 #include <crypto/aead.h>
 #include <crypto/curve25519.h>
+#include <crypto/mlkem.h>
 #include <crypto/sha2.h>
 #include <crypto/utils.h>
 #include <crypto/xwing.h>
@@ -405,6 +406,8 @@ static const char *kex_group_name(int group)
 		return "X25519";
 	case CEPH_KEX_GROUP_XWING:
 		return "X-Wing";
+	case CEPH_KEX_GROUP_MLKEM1024:
+		return "ML-KEM-1024";
 	default:
 		return "none";
 	}
@@ -418,6 +421,8 @@ static void clear_kex(struct ceph_connection *con)
 		struct ceph_kex *kex = &con->v2.kex[i];
 
 		memzero_explicit(kex->secret, sizeof(kex->secret));
+		kfree_sensitive(kex->mlkem_sk);
+		kex->mlkem_sk = NULL;
 		kfree_sensitive(kex->public);
 		kex->public = NULL;
 		kex->public_len = 0;
@@ -431,12 +436,32 @@ static int init_one_kex(struct ceph_kex *kex, int group)
 	unsigned int noio_flag;
 	int ret;
 
-	kex->public_len = group == CEPH_KEX_GROUP_XWING ?
-			  XWING_PUBLIC_KEY_BYTES : CURVE25519_KEY_SIZE;
+	switch (group) {
+	case CEPH_KEX_GROUP_XWING:
+		kex->public_len = XWING_PUBLIC_KEY_BYTES;
+		break;
+	case CEPH_KEX_GROUP_MLKEM1024:
+		kex->public_len = MLKEM1024_PUBLIC_KEY_BYTES;
+		break;
+	default:
+		kex->public_len = CURVE25519_KEY_SIZE;
+		break;
+	}
 	kex->public = kmalloc(kex->public_len, GFP_NOIO);
 	if (!kex->public)
 		return -ENOMEM;
 	kex->group = group;
+
+	if (group == CEPH_KEX_GROUP_MLKEM1024) {
+		kex->mlkem_sk = kmalloc(MLKEM1024_SECRET_KEY_BYTES, GFP_NOIO);
+		if (!kex->mlkem_sk)
+			return -ENOMEM;
+		/* mlkem1024_keygen() allocates with GFP_KERNEL */
+		noio_flag = memalloc_noio_save();
+		ret = mlkem1024_keygen(kex->public, kex->mlkem_sk);
+		memalloc_noio_restore(noio_flag);
+		return ret;
+	}
 
 	if (group == CEPH_KEX_GROUP_XWING) {
 		static_assert(XWING_SECRET_KEY_BYTES == CEPH_KEX_SECRET_LEN);
@@ -457,7 +482,8 @@ static int init_one_kex(struct ceph_kex *kex, int group)
 static int init_kex(struct ceph_connection *con)
 {
 	static const int groups[] = {
-		CEPH_KEX_GROUP_XWING, CEPH_KEX_GROUP_X25519
+		CEPH_KEX_GROUP_XWING, CEPH_KEX_GROUP_MLKEM1024,
+		CEPH_KEX_GROUP_X25519
 	};
 	unsigned int mask = from_msgr(con->msgr)->options->ms_pfs_groups;
 	int i, ret;
@@ -481,8 +507,8 @@ static int init_kex(struct ceph_connection *con)
 
 /*
  * The shared secret of our key and the server's key share: X25519 of
- * our private key and the server's public key, or the X-Wing
- * decapsulation of the server's ciphertext.
+ * our private key and the server's public key, or the X-Wing or
+ * ML-KEM-1024 decapsulation of the server's ciphertext.
  */
 static int kex_shared_secret(struct ceph_kex *kex, const u8 *peer,
 			     int peer_len, u8 z[CEPH_KEX_SECRET_LEN])
@@ -507,6 +533,15 @@ static int kex_shared_secret(struct ceph_kex *kex, const u8 *peer,
 		 */
 		noio_flag = memalloc_noio_save();
 		ret = xwing_decaps(z, peer, kex->secret);
+		memalloc_noio_restore(noio_flag);
+		return ret;
+	case CEPH_KEX_GROUP_MLKEM1024:
+		static_assert(MLKEM_SHARED_SECRET_BYTES == CEPH_KEX_SECRET_LEN);
+		if (peer_len != MLKEM1024_CIPHERTEXT_BYTES)
+			return -EINVAL;
+		/* a bad ciphertext gives a pseudorandom secret, as above */
+		noio_flag = memalloc_noio_save();
+		ret = mlkem1024_decaps(z, peer, kex->mlkem_sk);
 		memalloc_noio_restore(noio_flag);
 		return ret;
 	default:
@@ -647,9 +682,9 @@ static int kex_catkdf(bool sha384, int group, const u8 *z, int z_len,
  * Mix the key exchange shared secret Z into the connection secret (see
  * kex_catkdf()).  A is our (the client's) key share of the group the
  * server picked and B the server's: the X25519 public keys, or the X-Wing
- * public key and ciphertext.  The ephemeral private keys and Z are wiped
- * afterwards, so a later compromise of the CephX keys does not reveal the
- * stream key.
+ * or ML-KEM-1024 public key and ciphertext.  The ephemeral private keys
+ * and Z are wiped afterwards, so a later compromise of the CephX keys
+ * does not reveal the stream key.
  */
 static int derive_con_secret(struct ceph_connection *con,
 			     const u8 *share, int share_len,
