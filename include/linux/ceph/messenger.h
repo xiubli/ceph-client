@@ -427,11 +427,20 @@ struct ceph_connection_v2_info {
 
 	struct hmac_sha256_key hmac_key;  /* post-auth signature */
 	bool hmac_key_set;
-	struct crypto_aead *gcm_tfm;  /* on-wire encryption */
+	struct crypto_aead *gcm_tfm;  /* on-wire decryption */
+	struct crypto_aead *gcm_out_tfm;  /* on-wire encryption */
 	struct aead_request *gcm_req;
 	struct crypto_wait gcm_wait;
 	struct ceph_gcm_nonce in_gcm_nonce;
 	struct ceph_gcm_nonce out_gcm_nonce;
+	/* current keys and their periods, for the key update */
+	u8 in_gcm_key[CEPH_GCM256_KEY_LEN];
+	u8 out_gcm_key[CEPH_GCM256_KEY_LEN];
+	int gcm_key_len;
+	u64 in_key_period;
+	u64 out_key_period;
+	u64 out_key_bytes;  /* encrypted with the current out key */
+	unsigned long out_key_stamp;  /* jiffies when it was set */
 
 	struct page **in_enc_pages;
 	int in_enc_page_cnt;

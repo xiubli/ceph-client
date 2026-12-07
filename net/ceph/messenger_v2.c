@@ -19,6 +19,7 @@
 #include <linux/crc32c.h>
 #include <linux/fips.h>
 #include <linux/net.h>
+#include <linux/random.h>
 #include <linux/scatterlist.h>
 #include <linux/socket.h>
 #include <linux/sched/mm.h>
@@ -52,6 +53,17 @@
 #define FRAME_TAG_KEEPALIVE2		18
 #define FRAME_TAG_KEEPALIVE2_ACK	19
 #define FRAME_TAG_ACK			20
+#define FRAME_TAG_KEY_UPDATE		23
+
+/*
+ * Key update (CEPH_MSGR2_FEATURE_KEY_UPDATE): the out key is replaced
+ * after it has encrypted this many bytes, or when it is this old and a
+ * frame is sent.  Same as the ms_key_update_bytes and
+ * ms_key_update_interval defaults of the userspace messenger.
+ */
+#define CEPH_KEY_UPDATE_SALT_LEN	32
+#define CEPH_KEY_UPDATE_BYTES		(64ULL << 30)
+#define CEPH_KEY_UPDATE_INTERVAL	(3600 * HZ)
 
 #define FRAME_LATE_STATUS_ABORTED	0x1
 #define FRAME_LATE_STATUS_COMPLETE	0xe
@@ -1277,6 +1289,9 @@ static int verify_epilogue_crcs(struct ceph_connection *con, u32 front_crc,
 	return 0;
 }
 
+static void key_update_derive(u8 *key, int key_len, bool server_to_client,
+			      u64 period, const u8 *salt);
+
 static int setup_crypto(struct ceph_connection *con,
 			const u8 *session_key, int session_key_len,
 			const u8 *con_secret, int con_secret_len)
@@ -1288,7 +1303,8 @@ static int setup_crypto(struct ceph_connection *con,
 	dout("%s con %p con_mode %d session_key_len %d con_secret_len %d\n",
 	     __func__, con, con->v2.con_mode, session_key_len, con_secret_len);
 	lockdep_assert_held(&con->mutex);
-	WARN_ON(con->v2.hmac_key_set || con->v2.gcm_tfm || con->v2.gcm_req);
+	WARN_ON(con->v2.hmac_key_set || con->v2.gcm_tfm || con->v2.gcm_out_tfm ||
+		con->v2.gcm_req);
 
 	switch (con->v2.con_mode) {
 	case CEPH_CON_MODE_CRC:
@@ -1328,8 +1344,14 @@ static int setup_crypto(struct ceph_connection *con,
 		return -EINVAL;
 	}
 
+	/*
+	 * One tfm per direction: both start with the same key, but a key
+	 * update replaces them separately.
+	 */
 	noio_flag = memalloc_noio_save();
 	con->v2.gcm_tfm = crypto_alloc_aead("gcm(aes)", 0, 0);
+	if (!IS_ERR(con->v2.gcm_tfm))
+		con->v2.gcm_out_tfm = crypto_alloc_aead("gcm(aes)", 0, 0);
 	memalloc_noio_restore(noio_flag);
 	if (IS_ERR(con->v2.gcm_tfm)) {
 		ret = PTR_ERR(con->v2.gcm_tfm);
@@ -1337,10 +1359,39 @@ static int setup_crypto(struct ceph_connection *con,
 		pr_err("failed to allocate gcm tfm context: %d\n", ret);
 		return ret;
 	}
+	if (IS_ERR(con->v2.gcm_out_tfm)) {
+		ret = PTR_ERR(con->v2.gcm_out_tfm);
+		con->v2.gcm_out_tfm = NULL;
+		pr_err("failed to allocate gcm tfm context: %d\n", ret);
+		return ret;
+	}
 
-	WARN_ON((unsigned long)con_secret &
-		crypto_aead_alignmask(con->v2.gcm_tfm));
-	ret = crypto_aead_setkey(con->v2.gcm_tfm, con_secret, key_len);
+	memcpy(con->v2.in_gcm_key, con_secret, key_len);
+	memcpy(con->v2.out_gcm_key, con_secret, key_len);
+	con->v2.gcm_key_len = key_len;
+	if (con->v2.con_mode == CEPH_CON_MODE_SECURE_AES256) {
+		/*
+		 * One key per direction from the start: the period 0
+		 * keys, i.e. the key update with t = 0 and an all-zero
+		 * salt.  The two nonces start at independent random
+		 * values, so with a shared key they could overlap.
+		 */
+		static const u8 zero_salt[CEPH_KEY_UPDATE_SALT_LEN];
+
+		key_update_derive(con->v2.in_gcm_key, key_len, true, 0,
+				  zero_salt);
+		key_update_derive(con->v2.out_gcm_key, key_len, false, 0,
+				  zero_salt);
+	}
+	con->v2.in_key_period = 0;
+	con->v2.out_key_period = 0;
+	con->v2.out_key_bytes = 0;
+	con->v2.out_key_stamp = jiffies;
+
+	ret = crypto_aead_setkey(con->v2.gcm_tfm, con->v2.in_gcm_key, key_len);
+	if (!ret)
+		ret = crypto_aead_setkey(con->v2.gcm_out_tfm,
+					 con->v2.out_gcm_key, key_len);
 	if (ret) {
 		pr_err("failed to set gcm key: %d\n", ret);
 		return ret;
@@ -1348,6 +1399,9 @@ static int setup_crypto(struct ceph_connection *con,
 
 	WARN_ON(crypto_aead_ivsize(con->v2.gcm_tfm) != CEPH_GCM_IV_LEN);
 	ret = crypto_aead_setauthsize(con->v2.gcm_tfm, CEPH_GCM_TAG_LEN);
+	if (!ret)
+		ret = crypto_aead_setauthsize(con->v2.gcm_out_tfm,
+					      CEPH_GCM_TAG_LEN);
 	if (ret) {
 		pr_err("failed to set gcm tag size: %d\n", ret);
 		return ret;
@@ -1411,6 +1465,9 @@ static int gcm_crypt(struct ceph_connection *con, bool encrypt,
 
 	nonce = encrypt ? &con->v2.out_gcm_nonce : &con->v2.in_gcm_nonce;
 
+	/* both tfms are gcm(aes), so the request fits either */
+	aead_request_set_tfm(con->v2.gcm_req, encrypt ? con->v2.gcm_out_tfm :
+							con->v2.gcm_tfm);
 	aead_request_set_ad(con->v2.gcm_req, 0);  /* no AAD */
 	aead_request_set_crypt(con->v2.gcm_req, src, dst, src_len, (u8 *)nonce);
 	ret = crypto_wait_req(encrypt ? crypto_aead_encrypt(con->v2.gcm_req) :
@@ -1420,7 +1477,64 @@ static int gcm_crypt(struct ceph_connection *con, bool encrypt,
 		return ret;
 
 	gcm_inc_nonce(nonce);
+	if (encrypt)
+		con->v2.out_key_bytes += src_len;
 	return 0;
+}
+
+/*
+ * Key update of BSI TR-02102-1 (section 3.3), as in the userspace
+ * messenger:
+ *
+ *   K(t+1) = HKDF-H(salt, K(t), "ceph msgr2 key update" || d || t, L)
+ *
+ * with d = 0 from client to server and 1 from server to client, t the
+ * new period (u64 little-endian), L the key length and H SHA-384 for
+ * AES-256-GCM, SHA-256 for AES-128-GCM.  key holds K(t) on entry and
+ * K(t+1) on return.  L <= HashLen, so one HKDF-Expand block is enough.
+ */
+static void key_update_derive(u8 *key, int key_len, bool server_to_client,
+			      u64 period, const u8 *salt)
+{
+	static const char label[] = "ceph msgr2 key update";
+	u8 info[sizeof(label) - 1 + 1 + sizeof(__le64) + 1];
+	u8 prk[SHA384_DIGEST_SIZE];
+	u8 okm[SHA384_DIGEST_SIZE];
+	__le64 t = cpu_to_le64(period);
+	u8 *p = info;
+
+	memcpy(p, label, sizeof(label) - 1);
+	p += sizeof(label) - 1;
+	*p++ = server_to_client;
+	memcpy(p, &t, sizeof(t));
+	p += sizeof(t);
+	*p++ = 1;  /* HKDF-Expand counter */
+
+	if (key_len > CEPH_GCM128_KEY_LEN) {
+		hmac_sha384_usingrawkey(salt, CEPH_KEY_UPDATE_SALT_LEN, key,
+					key_len, prk);
+		hmac_sha384_usingrawkey(prk, SHA384_DIGEST_SIZE, info,
+					sizeof(info), okm);
+	} else {
+		hmac_sha256_usingrawkey(salt, CEPH_KEY_UPDATE_SALT_LEN, key,
+					key_len, prk);
+		hmac_sha256_usingrawkey(prk, SHA256_DIGEST_SIZE, info,
+					sizeof(info), okm);
+	}
+	memcpy(key, okm, key_len);
+	memzero_explicit(prk, sizeof(prk));
+	memzero_explicit(okm, sizeof(okm));
+}
+
+static bool key_update_due(struct ceph_connection *con)
+{
+	if (!con_secure(con) ||
+	    !HAVE_MSGR2_FEATURE(con->v2.peer_features, KEY_UPDATE))
+		return false;
+
+	return con->v2.out_key_bytes >= CEPH_KEY_UPDATE_BYTES ||
+	       time_after_eq(jiffies, con->v2.out_key_stamp +
+				      CEPH_KEY_UPDATE_INTERVAL);
 }
 
 static void get_bvec_at(struct ceph_msg_data_cursor *cursor,
@@ -2234,6 +2348,49 @@ static int prepare_ack(struct ceph_connection *con)
 
 	reset_out_kvecs(con);
 	return prepare_control(con, FRAME_TAG_ACK, con->v2.out_buf, 8);
+}
+
+/*
+ * KEY_UPDATE is encrypted with the old key, every later frame with the
+ * new one.  Frames are encrypted when they are prepared, so the key can
+ * be replaced right away.
+ */
+static int prepare_key_update(struct ceph_connection *con)
+{
+	int ctrl_len = 8 + 4 + CEPH_KEY_UPDATE_SALT_LEN;
+	u64 period = con->v2.out_key_period + 1;
+	u8 salt[CEPH_KEY_UPDATE_SALT_LEN];
+	void *p;
+	int ret;
+
+	dout("%s con %p period %llu after %llu bytes\n", __func__, con,
+	     period, con->v2.out_key_bytes);
+	lockdep_assert_held(&con->mutex);
+
+	get_random_bytes(salt, sizeof(salt));
+	p = CTRL_BODY(con->v2.out_buf);
+	ceph_encode_64(&p, period);
+	ceph_encode_32(&p, sizeof(salt));
+	ceph_encode_copy(&p, salt, sizeof(salt));
+
+	reset_out_kvecs(con);
+	ret = prepare_control(con, FRAME_TAG_KEY_UPDATE, con->v2.out_buf,
+			      ctrl_len);
+	if (ret)
+		return ret;
+
+	key_update_derive(con->v2.out_gcm_key, con->v2.gcm_key_len,
+			  false, period, salt);
+	ret = crypto_aead_setkey(con->v2.gcm_out_tfm, con->v2.out_gcm_key,
+				 con->v2.gcm_key_len);
+	if (ret) {
+		pr_err("failed to set gcm key: %d\n", ret);
+		return ret;
+	}
+	con->v2.out_key_period = period;
+	con->v2.out_key_bytes = 0;
+	con->v2.out_key_stamp = jiffies;
+	return 0;
 }
 
 static void prepare_epilogue_plain(struct ceph_connection *con,
@@ -3554,6 +3711,42 @@ bad:
 	return -EINVAL;
 }
 
+static int process_key_update(struct ceph_connection *con, void *p,
+			      void *end)
+{
+	u64 period;
+	u32 len;
+	int ret;
+
+	ceph_decode_64_safe(&p, end, period, bad);
+	ceph_decode_32_safe(&p, end, len, bad);
+	ceph_decode_need(&p, end, len, bad);
+
+	dout("%s con %p period %llu len %u\n", __func__, con, period, len);
+	if (!con_secure(con) || period != con->v2.in_key_period + 1 ||
+	    len != CEPH_KEY_UPDATE_SALT_LEN) {
+		pr_err("bad key update: period %llu after %llu, salt length %u\n",
+		       period, con->v2.in_key_period, len);
+		con->error_msg = "protocol error, bad key update";
+		return -EINVAL;
+	}
+
+	key_update_derive(con->v2.in_gcm_key, con->v2.gcm_key_len, true,
+			  period, p);
+	ret = crypto_aead_setkey(con->v2.gcm_tfm, con->v2.in_gcm_key,
+				 con->v2.gcm_key_len);
+	if (ret) {
+		pr_err("failed to set gcm key: %d\n", ret);
+		return ret;
+	}
+	con->v2.in_key_period = period;
+	return 0;
+
+bad:
+	pr_err("failed to decode key_update\n");
+	return -EINVAL;
+}
+
 static int process_control(struct ceph_connection *con, void *p, void *end)
 {
 	int tag = con->v2.in_desc.fd_tag;
@@ -3601,6 +3794,9 @@ static int process_control(struct ceph_connection *con, void *p, void *end)
 		break;
 	case FRAME_TAG_ACK:
 		ret = process_ack(con, p, end);
+		break;
+	case FRAME_TAG_KEY_UPDATE:
+		ret = process_key_update(con, p, end);
 		break;
 	default:
 		pr_err("bad tag %d\n", tag);
@@ -4136,6 +4332,15 @@ static int populate_out_iter(struct ceph_connection *con)
 	}
 
 	WARN_ON(con->v2.out_state != OUT_S_GET_NEXT);
+
+	if (key_update_due(con)) {
+		ret = prepare_key_update(con);
+		if (ret) {
+			pr_err("prepare_key_update failed: %d\n", ret);
+			return ret;
+		}
+		goto populated;
+	}
 
 	/* hold con->out_lock while checking for things to write and
 	 * unlock it after clearing CEPH_CON_F_WRITE_PENDING to avoid
@@ -4675,4 +4880,14 @@ void ceph_con_v2_reset_protocol(struct ceph_connection *con)
 		crypto_free_aead(con->v2.gcm_tfm);
 		con->v2.gcm_tfm = NULL;
 	}
+	if (con->v2.gcm_out_tfm) {
+		crypto_free_aead(con->v2.gcm_out_tfm);
+		con->v2.gcm_out_tfm = NULL;
+	}
+	memzero_explicit(con->v2.in_gcm_key, sizeof(con->v2.in_gcm_key));
+	memzero_explicit(con->v2.out_gcm_key, sizeof(con->v2.out_gcm_key));
+	con->v2.gcm_key_len = 0;
+	con->v2.in_key_period = 0;
+	con->v2.out_key_period = 0;
+	con->v2.out_key_bytes = 0;
 }
