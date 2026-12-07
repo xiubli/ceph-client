@@ -70,6 +70,8 @@ struct ceph_x_reply_header {
 struct ceph_x_server_challenge {
 	__u8 struct_v;
 	__le64 server_challenge;
+	/* v2 (cephx_require_version 3): 128-bit challenge */
+	__le64 server_challenge_ext;
 } __attribute__ ((packed));
 
 struct ceph_x_authenticate {
@@ -78,6 +80,8 @@ struct ceph_x_authenticate {
 	__le64 key;
 	/* old_ticket blob */
 	/* nautilus+: other_keys */
+	/* v4: full-length challenge response */
+	/* v5: client_challenge_ext */
 } __attribute__ ((packed));
 
 struct ceph_x_service_ticket_request {
@@ -88,6 +92,13 @@ struct ceph_x_service_ticket_request {
 struct ceph_x_challenge_blob {
 	__le64 server_challenge;
 	__le64 client_challenge;
+} __attribute__ ((packed));
+
+/* what the full-length response covers after a 128-bit challenge */
+struct ceph_x_challenge_blob_ext {
+	struct ceph_x_challenge_blob b;
+	__le64 server_challenge_ext;
+	__le64 client_challenge_ext;
 } __attribute__ ((packed));
 
 

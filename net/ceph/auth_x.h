@@ -42,6 +42,7 @@ struct ceph_x_info {
 
 	bool starting;
 	u64 server_challenge;
+	u64 server_challenge_ext;  /* 128-bit challenge if not 0 */
 
 	unsigned int have_keys;
 	struct rb_root ticket_handlers;

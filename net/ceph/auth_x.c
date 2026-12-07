@@ -559,6 +559,8 @@ static int ceph_x_build_request(struct ceph_auth_client *ac,
 		struct ceph_x_authenticate *auth = (void *)(head + 1);
 		void *enc_buf = xi->auth_authorizer.enc_buf;
 		struct ceph_x_challenge_blob *blob;
+		struct ceph_x_challenge_blob_ext *blob_ext = NULL;
+		__le64 client_challenge_ext;
 		u64 *u;
 
 		p = auth + 1;
@@ -571,12 +573,17 @@ static int ceph_x_build_request(struct ceph_auth_client *ac,
 		if (xi->secret.type == CEPH_CRYPTO_AES) {
 			blob = enc_buf + ceph_x_encrypt_offset(&xi->secret);
 		} else {
-			BUILD_BUG_ON(SHA256_DIGEST_SIZE + sizeof(*blob) >
+			BUILD_BUG_ON(SHA256_DIGEST_SIZE + sizeof(*blob_ext) >
 				     CEPHX_AU_ENC_BUF_LEN);
-			blob = enc_buf + SHA256_DIGEST_SIZE;
+			blob_ext = enc_buf + SHA256_DIGEST_SIZE;
+			blob = &blob_ext->b;
 		}
 
 		get_random_bytes(&auth->client_challenge, sizeof(u64));
+		/* the other half of a 128-bit client challenge, never 0 */
+		do {
+			get_random_bytes(&client_challenge_ext, sizeof(u64));
+		} while (!client_challenge_ext);
 		blob->client_challenge = auth->client_challenge;
 		blob->server_challenge = cpu_to_le64(xi->server_challenge);
 
@@ -592,7 +599,7 @@ static int ceph_x_build_request(struct ceph_auth_client *ac,
 			ret = SHA256_DIGEST_SIZE;
 		}
 
-		auth->struct_v = 3;  /* nautilus+ */
+		auth->struct_v = 5;  /* v4: full-length response, v5: ext */
 		auth->key = 0;
 		for (u = (u64 *)enc_buf; u + 1 <= (u64 *)(enc_buf + ret); u++)
 			auth->key ^= *(__le64 *)u;
@@ -609,6 +616,36 @@ static int ceph_x_build_request(struct ceph_auth_client *ac,
 		need = ac->want_keys & ~CEPH_ENTITY_TYPE_AUTH;
 		WARN_ON(!need);
 		ceph_encode_32_safe(&p, end, need, e_range);
+
+		/*
+		 * v4: the HMAC-SHA256 that auth->key folds, for monitors
+		 * that check the whole of it (cephx_require_version 3).
+		 * Not defined for CEPH_CRYPTO_AES.
+		 */
+		if (xi->secret.type == CEPH_CRYPTO_AES) {
+			ceph_encode_32_safe(&p, end, 0, e_range);
+		} else {
+			/*
+			 * After a 128-bit challenge it also covers both
+			 * extensions; auth->key above stays the 64-bit
+			 * response to the 64-bit challenges.
+			 */
+			if (xi->server_challenge_ext) {
+				blob_ext->server_challenge_ext =
+					cpu_to_le64(xi->server_challenge_ext);
+				blob_ext->client_challenge_ext =
+					client_challenge_ext;
+				ceph_hmac_sha256(&xi->secret, blob_ext,
+						 sizeof(*blob_ext), enc_buf);
+			}
+			ceph_encode_32_safe(&p, end, SHA256_DIGEST_SIZE,
+					    e_range);
+			ceph_encode_copy_safe(&p, end, enc_buf,
+					      SHA256_DIGEST_SIZE, e_range);
+		}
+		/* v5: the second half of the client challenge */
+		ceph_encode_64_safe(&p, end, le64_to_cpu(client_challenge_ext),
+				    e_range);
 		return p - buf;
 	}
 
@@ -749,11 +786,18 @@ static int ceph_x_handle_reply(struct ceph_auth_client *ac, u64 global_id,
 		/* it's a hello */
 		struct ceph_x_server_challenge *sc = buf;
 
-		if (len != sizeof(*sc))
+		/* v1: 64-bit challenge, v2: 128-bit */
+		if (len < 1)
+			return -EINVAL;
+		if (len != (sc->struct_v >= 2 ? sizeof(*sc) :
+			    offsetof(struct ceph_x_server_challenge,
+				     server_challenge_ext)))
 			return -EINVAL;
 		xi->server_challenge = le64_to_cpu(sc->server_challenge);
-		dout("handle_reply got server challenge %llx\n",
-		     xi->server_challenge);
+		xi->server_challenge_ext = sc->struct_v >= 2 ?
+			le64_to_cpu(sc->server_challenge_ext) : 0;
+		dout("handle_reply got server challenge %llx %llx\n",
+		     xi->server_challenge, xi->server_challenge_ext);
 		xi->starting = false;
 		xi->have_keys &= ~CEPH_ENTITY_TYPE_AUTH;
 		return -EAGAIN;
@@ -988,6 +1032,7 @@ static void ceph_x_reset(struct ceph_auth_client *ac)
 	dout("reset\n");
 	xi->starting = true;
 	xi->server_challenge = 0;
+	xi->server_challenge_ext = 0;
 }
 
 static void ceph_x_destroy(struct ceph_auth_client *ac)
