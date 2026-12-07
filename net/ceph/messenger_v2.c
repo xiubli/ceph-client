@@ -11,6 +11,7 @@
 #include <crypto/curve25519.h>
 #include <crypto/sha2.h>
 #include <crypto/utils.h>
+#include <crypto/xwing.h>
 #include <linux/bvec.h>
 #include <linux/crc32c.h>
 #include <linux/fips.h>
@@ -397,27 +398,120 @@ static bool con_key_share(struct ceph_connection *con)
 	       HAVE_MSGR2_FEATURE(con->v2.peer_features, KEY_SHARE);
 }
 
-static void clear_kex(struct ceph_connection *con)
+static const char *kex_group_name(int group)
 {
-	memzero_explicit(con->v2.kex_secret, sizeof(con->v2.kex_secret));
-	memzero_explicit(con->v2.kex_public, sizeof(con->v2.kex_public));
-	con->v2.kex_set = false;
+	switch (group) {
+	case CEPH_KEX_GROUP_X25519:
+		return "X25519";
+	case CEPH_KEX_GROUP_XWING:
+		return "X-Wing";
+	default:
+		return "none";
+	}
 }
 
+static void clear_kex(struct ceph_connection *con)
+{
+	int i;
+
+	for (i = 0; i < con->v2.kex_cnt; i++) {
+		struct ceph_kex *kex = &con->v2.kex[i];
+
+		memzero_explicit(kex->secret, sizeof(kex->secret));
+		kfree_sensitive(kex->public);
+		kex->public = NULL;
+		kex->public_len = 0;
+		kex->group = 0;
+	}
+	con->v2.kex_cnt = 0;
+}
+
+static int init_one_kex(struct ceph_kex *kex, int group)
+{
+	unsigned int noio_flag;
+	int ret;
+
+	kex->public_len = group == CEPH_KEX_GROUP_XWING ?
+			  XWING_PUBLIC_KEY_BYTES : CURVE25519_KEY_SIZE;
+	kex->public = kmalloc(kex->public_len, GFP_NOIO);
+	if (!kex->public)
+		return -ENOMEM;
+	kex->group = group;
+
+	if (group == CEPH_KEX_GROUP_XWING) {
+		static_assert(XWING_SECRET_KEY_BYTES == CEPH_KEX_SECRET_LEN);
+		/* xwing_keygen() allocates with GFP_KERNEL */
+		noio_flag = memalloc_noio_save();
+		ret = xwing_keygen(kex->public, kex->secret);
+		memalloc_noio_restore(noio_flag);
+		return ret;
+	}
+
+	static_assert(CURVE25519_KEY_SIZE == CEPH_KEX_SECRET_LEN);
+	get_random_bytes(kex->secret, CURVE25519_KEY_SIZE);
+	curve25519_clamp_secret(kex->secret);
+	return curve25519_generate_public(kex->public, kex->secret) ? 0 : -EIO;
+}
+
+/* a fresh key of every group in ms_pfs_groups, in order of preference */
 static int init_kex(struct ceph_connection *con)
 {
-	if (con->v2.kex_set)
+	static const int groups[] = {
+		CEPH_KEX_GROUP_XWING, CEPH_KEX_GROUP_X25519
+	};
+	unsigned int mask = from_msgr(con->msgr)->options->ms_pfs_groups;
+	int i, ret;
+
+	static_assert(ARRAY_SIZE(groups) == CEPH_KEX_MAX_GROUPS);
+	if (con->v2.kex_cnt)
 		return 0;  /* reuse across AUTH_BAD_METHOD retries */
 
-	get_random_bytes(con->v2.kex_secret, sizeof(con->v2.kex_secret));
-	curve25519_clamp_secret(con->v2.kex_secret);
-	if (!curve25519_generate_public(con->v2.kex_public,
-					con->v2.kex_secret)) {
-		clear_kex(con);
-		return -EIO;
+	for (i = 0; i < ARRAY_SIZE(groups); i++) {
+		if (!(mask & BIT(groups[i])))
+			continue;
+		/* count it first, so that clear_kex() frees it on error */
+		ret = init_one_kex(&con->v2.kex[con->v2.kex_cnt++], groups[i]);
+		if (ret) {
+			clear_kex(con);
+			return ret;
+		}
 	}
-	con->v2.kex_set = true;
 	return 0;
+}
+
+/*
+ * The shared secret of our key and the server's key share: X25519 of
+ * our private key and the server's public key, or the X-Wing
+ * decapsulation of the server's ciphertext.
+ */
+static int kex_shared_secret(struct ceph_kex *kex, const u8 *peer,
+			     int peer_len, u8 z[CEPH_KEX_SECRET_LEN])
+{
+	unsigned int noio_flag;
+	int ret;
+
+	switch (kex->group) {
+	case CEPH_KEX_GROUP_X25519:
+		if (peer_len != CURVE25519_KEY_SIZE)
+			return -EINVAL;
+		/* fails for a low-order peer key (all-zero shared secret) */
+		return curve25519(z, kex->secret, peer) ? 0 : -EINVAL;
+	case CEPH_KEX_GROUP_XWING:
+		static_assert(XWING_SHARED_SECRET_BYTES == CEPH_KEX_SECRET_LEN);
+		if (peer_len != XWING_CIPHERTEXT_BYTES)
+			return -EINVAL;
+		/*
+		 * A bad ciphertext gives a pseudorandom secret (implicit
+		 * rejection), and the connection fails the signature
+		 * check.
+		 */
+		noio_flag = memalloc_noio_save();
+		ret = xwing_decaps(z, peer, kex->secret);
+		memalloc_noio_restore(noio_flag);
+		return ret;
+	default:
+		return -EINVAL;
+	}
 }
 
 /* whether the key exchange of this group uses SHA-384, else SHA-256 */
@@ -550,43 +644,48 @@ static int kex_catkdf(bool sha384, int group, const u8 *z, int z_len,
 }
 
 /*
- * Mix the X25519 shared secret X25519(a, B) into the connection secret
- * (see kex_catkdf()).  A is our (the client's) public key, B the server's.
- * The ephemeral private key and the shared secret are wiped afterwards,
- * so a later compromise of the CephX keys does not reveal the stream key.
+ * Mix the key exchange shared secret Z into the connection secret (see
+ * kex_catkdf()).  A is our (the client's) key share of the group the
+ * server picked and B the server's: the X25519 public keys, or the X-Wing
+ * public key and ciphertext.  The ephemeral private keys and Z are wiped
+ * afterwards, so a later compromise of the CephX keys does not reveal the
+ * stream key.
  */
 static int derive_con_secret(struct ceph_connection *con,
 			     const u8 *share, int share_len,
-			     u8 *con_secret, int con_secret_len)
+			     u8 *con_secret, int con_secret_len, int *group)
 {
-	u8 z[CEPH_KEX_KEY_LEN];
+	struct ceph_kex *kex = NULL;
+	u8 z[CEPH_KEX_SECRET_LEN];
 	const u8 *peer;
-	int ret = 0;
+	int peer_len;
+	int i;
+	int ret;
 
-	if (!con->v2.kex_set || share_len < 2 ||
-	    get_unaligned_le16(share) != CEPH_KEX_GROUP_X25519) {
+	if (share_len >= 2) {
+		for (i = 0; i < con->v2.kex_cnt; i++) {
+			if (con->v2.kex[i].group == get_unaligned_le16(share))
+				kex = &con->v2.kex[i];
+		}
+	}
+	if (!kex) {
 		pr_err("key share of a group not offered\n");
 		ret = -EINVAL;
 		goto out;
 	}
-	if (share_len != CEPH_KEX_SHARE_LEN) {
-		pr_err("bad key share len %d\n", share_len);
-		ret = -EINVAL;
-		goto out;
-	}
+	*group = kex->group;
 	peer = share + 2;
+	peer_len = share_len - 2;
 
-	/* fails for a low-order peer key (all-zero shared secret) */
-	if (!curve25519(z, con->v2.kex_secret, peer)) {
-		pr_err("bad key share\n");
-		ret = -EINVAL;
+	ret = kex_shared_secret(kex, peer, peer_len, z);
+	if (ret) {
+		pr_err("bad %s key share: %d\n", kex_group_name(kex->group), ret);
 		goto out;
 	}
 
-	ret = kex_catkdf(kex_sha384(con, CEPH_KEX_GROUP_X25519),
-			 CEPH_KEX_GROUP_X25519, z, sizeof(z),
-			 con->v2.kex_public, CEPH_KEX_KEY_LEN,
-			 peer, CEPH_KEX_KEY_LEN, con_secret, con_secret_len);
+	ret = kex_catkdf(kex_sha384(con, kex->group), kex->group, z, sizeof(z),
+			 kex->public, kex->public_len, peer, peer_len,
+			 con_secret, con_secret_len);
 
 out:
 	memzero_explicit(z, sizeof(z));
@@ -1678,8 +1777,8 @@ static int prepare_auth_request(struct ceph_connection *con)
 
 	/*
 	 * With KEY_SHARE the frame ends with a list of key shares after the
-	 * auth payload, one per group we offer: our X25519 public key if we
-	 * may use a secure mode, otherwise none.
+	 * auth payload, one per group we offer (the group id and our public
+	 * key) if we may use a secure mode, otherwise none.
 	 */
 	share_len = 0;
 	if (con_key_share(con)) {
@@ -1696,9 +1795,10 @@ static int prepare_auth_request(struct ceph_connection *con)
 			ret = init_kex(con);
 			if (ret)
 				return ret;
-			share_len = CEPH_KEX_SHARE_LEN;
+			for (i = 0; i < con->v2.kex_cnt; i++)
+				share_len += 4 + 2 + con->v2.kex[i].public_len;
 		}
-		tail_len = 4 + (share_len ? 4 + share_len : 0);
+		tail_len = 4 + share_len;
 	} else {
 		tail_len = 0;
 	}
@@ -1711,12 +1811,15 @@ static int prepare_auth_request(struct ceph_connection *con)
 	if (tail_len) {
 		void *p = authorizer_copy + authorizer_len;
 
-		ceph_encode_32(&p, share_len ? 1 : 0);
-		if (share_len) {
-			ceph_encode_32(&p, share_len);
-			ceph_encode_16(&p, CEPH_KEX_GROUP_X25519);
-			ceph_encode_copy(&p, con->v2.kex_public,
-					 CEPH_KEX_KEY_LEN);
+		int i, n = share_len ? con->v2.kex_cnt : 0;
+
+		ceph_encode_32(&p, n);
+		for (i = 0; i < n; i++) {
+			struct ceph_kex *kex = &con->v2.kex[i];
+
+			ceph_encode_32(&p, 2 + kex->public_len);
+			ceph_encode_16(&p, kex->group);
+			ceph_encode_copy(&p, kex->public, kex->public_len);
 		}
 	}
 
@@ -2803,11 +2906,14 @@ static int process_auth_done(struct ceph_connection *con, void *p, void *end)
 		goto out;
 
 	if (con_secure(con) && share_len) {
+		int group = 0;
+
 		ret = derive_con_secret(con, share, share_len, con_secret,
-					con_secret_len);
+					con_secret_len, &group);
 		if (ret)
 			goto out;
-		dout("%s con %p stream key mixed with X25519\n", __func__, con);
+		dout("%s con %p stream key mixed with %s\n", __func__, con,
+		     kex_group_name(group));
 	} else if (con_secure(con) &&
 		   con_ms_pfs(con) == CEPH_MS_PFS_REQUIRE) {
 		pr_err("%s%lld %s did not do the key exchange (ms_pfs=require)\n",
