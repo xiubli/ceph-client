@@ -345,7 +345,7 @@ bad:
  * encoded.
  */
 static int encrypt_authorizer(struct ceph_x_authorizer *au,
-			      u64 *server_challenge)
+			      u64 *server_challenge, u64 server_challenge_ext)
 {
 	struct ceph_x_authorize_a *msg_a;
 	struct ceph_x_authorize_b *msg_b;
@@ -358,7 +358,8 @@ static int encrypt_authorizer(struct ceph_x_authorizer *au,
 	end = au->buf->vec.iov_base + au->buf->vec.iov_len;
 
 	msg_b = p + ceph_x_encrypt_offset(&au->session_key);
-	msg_b->struct_v = 2;
+	/* v3 even without a 128-bit challenge: services ignore the rest */
+	msg_b->struct_v = 3;
 	msg_b->nonce = cpu_to_le64(au->nonce);
 	if (server_challenge) {
 		msg_b->have_challenge = 1;
@@ -368,6 +369,7 @@ static int encrypt_authorizer(struct ceph_x_authorizer *au,
 		msg_b->have_challenge = 0;
 		msg_b->server_challenge_plus_one = 0;
 	}
+	msg_b->server_challenge_ext = cpu_to_le64(server_challenge_ext);
 
 	ret = ceph_x_encrypt(&au->session_key,
 			     0 /* CEPHX_KEY_USAGE_AUTHORIZE */,
@@ -452,7 +454,7 @@ static int ceph_x_build_authorizer(struct ceph_auth_client *ac,
 	     le64_to_cpu(msg_a->ticket_blob.secret_id));
 
 	get_random_bytes(&au->nonce, sizeof(au->nonce));
-	ret = encrypt_authorizer(au, NULL);
+	ret = encrypt_authorizer(au, NULL, 0);
 	if (ret) {
 		pr_err("failed to encrypt authorizer: %d", ret);
 		goto out_au;
@@ -912,9 +914,11 @@ static int ceph_x_update_authorizer(
  */
 static int decrypt_authorizer_challenge(struct ceph_crypto_key *secret,
 					void *challenge, int challenge_len,
-					u64 *server_challenge)
+					u64 *server_challenge,
+					u64 *server_challenge_ext)
 {
 	void *dp, *dend;
+	u8 struct_v;
 	int ret;
 
 	/* no leading len */
@@ -928,9 +932,14 @@ static int decrypt_authorizer_challenge(struct ceph_crypto_key *secret,
 	dp = challenge + __ceph_x_encrypt_offset(secret);
 	dend = dp + ret;
 
-	ceph_decode_skip_8(&dp, dend, e_inval);  /* struct_v */
+	ceph_decode_8_safe(&dp, dend, struct_v, e_inval);
 	ceph_decode_64_safe(&dp, dend, *server_challenge, e_inval);
-	dout("%s server_challenge %llu\n", __func__, *server_challenge);
+	/* v1: 64-bit challenge, v2: 128-bit */
+	*server_challenge_ext = 0;
+	if (struct_v >= 2)
+		ceph_decode_64_safe(&dp, dend, *server_challenge_ext, e_inval);
+	dout("%s server_challenge %llu %llu\n", __func__, *server_challenge,
+	     *server_challenge_ext);
 	return 0;
 
 e_inval:
@@ -942,17 +951,18 @@ static int ceph_x_add_authorizer_challenge(struct ceph_auth_client *ac,
 					   void *challenge, int challenge_len)
 {
 	struct ceph_x_authorizer *au = (void *)a;
-	u64 server_challenge;
+	u64 server_challenge, server_challenge_ext;
 	int ret;
 
 	ret = decrypt_authorizer_challenge(&au->session_key, challenge,
-					   challenge_len, &server_challenge);
+					   challenge_len, &server_challenge,
+					   &server_challenge_ext);
 	if (ret) {
 		pr_err("failed to decrypt authorize challenge: %d", ret);
 		return ret;
 	}
 
-	ret = encrypt_authorizer(au, &server_challenge);
+	ret = encrypt_authorizer(au, &server_challenge, server_challenge_ext);
 	if (ret) {
 		pr_err("failed to encrypt authorizer w/ challenge: %d", ret);
 		return ret;

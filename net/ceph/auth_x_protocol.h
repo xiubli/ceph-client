@@ -122,11 +122,15 @@ struct ceph_x_authorize_b {
 	__le64 nonce;
 	__u8 have_challenge;
 	__le64 server_challenge_plus_one;
+	/* v3: the second half of a 128-bit challenge, echoed back */
+	__le64 server_challenge_ext;
 } __attribute__ ((packed));
 
 struct ceph_x_authorize_challenge {
 	__u8 struct_v;
 	__le64 server_challenge;
+	/* v2 (cephx_require_version 3): 128-bit challenge */
+	__le64 server_challenge_ext;
 } __attribute__ ((packed));
 
 struct ceph_x_authorize_reply {
