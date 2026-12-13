@@ -366,13 +366,9 @@ struct ceph_connection_v1_info {
 };
 
 #define CEPH_CRC_LEN			4
-#define CEPH_KEX_GROUP_X25519		1
-#define CEPH_KEX_GROUP_XWING		2  /* X25519 + ML-KEM-768 */
-#define CEPH_KEX_GROUP_SECP256R1MLKEM768 3  /* P-256 + ML-KEM-768 */
-#define CEPH_KEX_GROUP_MLKEM1024	4
-#define CEPH_KEX_GROUP_SECP384R1MLKEM1024 5  /* P-384 + ML-KEM-1024 */
-#define CEPH_KEX_MAX_GROUPS		5
-#define CEPH_KEX_SECRET_LEN		32  /* X25519 key or X-Wing seed */
+/* group 1 is ML-KEM-1024 alone, which only the daemons support */
+#define CEPH_KEX_GROUP_SECP384R1MLKEM1024 2  /* P-384 + ML-KEM-1024 */
+#define CEPH_KEX_MAX_GROUPS		1
 #define CEPH_KEX_MAX_Z_LEN		80  /* P-384 + ML-KEM shared secrets */
 
 #define CEPH_GCM128_KEY_LEN		16
@@ -457,9 +453,8 @@ struct ceph_connection_v2_info {
 	/* ephemeral keys for forward secrecy, one per group we offer */
 	struct ceph_kex {
 		int group;  /* CEPH_KEX_GROUP_* */
-		u8 secret[CEPH_KEX_SECRET_LEN];
 		u8 *mlkem_sk;  /* ML-KEM decapsulation key */
-		struct crypto_kpp *ecdh;  /* P-256/P-384 key of the hybrids */
+		struct crypto_kpp *ecdh;  /* P-384 key */
 		u8 *public;  /* our key share, without the group id */
 		int public_len;
 	} kex[CEPH_KEX_MAX_GROUPS];

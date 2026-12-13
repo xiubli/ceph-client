@@ -8,13 +8,11 @@
 #include <linux/ceph/ceph_debug.h>
 
 #include <crypto/aead.h>
-#include <crypto/curve25519.h>
 #include <crypto/ecdh.h>
 #include <crypto/kpp.h>
 #include <crypto/mlkem.h>
 #include <crypto/sha2.h>
 #include <crypto/utils.h>
-#include <crypto/xwing.h>
 #include <linux/bvec.h>
 #include <linux/crc32c.h>
 #include <linux/fips.h>
@@ -415,20 +413,8 @@ static bool con_key_share(struct ceph_connection *con)
 
 static const char *kex_group_name(int group)
 {
-	switch (group) {
-	case CEPH_KEX_GROUP_X25519:
-		return "X25519";
-	case CEPH_KEX_GROUP_XWING:
-		return "X-Wing";
-	case CEPH_KEX_GROUP_SECP256R1MLKEM768:
-		return "SecP256r1MLKEM768";
-	case CEPH_KEX_GROUP_MLKEM1024:
-		return "ML-KEM-1024";
-	case CEPH_KEX_GROUP_SECP384R1MLKEM1024:
-		return "SecP384r1MLKEM1024";
-	default:
-		return "none";
-	}
+	return group == CEPH_KEX_GROUP_SECP384R1MLKEM1024 ?
+	       "SecP384r1MLKEM1024" : "none";
 }
 
 static void clear_kex(struct ceph_connection *con)
@@ -438,7 +424,6 @@ static void clear_kex(struct ceph_connection *con)
 	for (i = 0; i < con->v2.kex_cnt; i++) {
 		struct ceph_kex *kex = &con->v2.kex[i];
 
-		memzero_explicit(kex->secret, sizeof(kex->secret));
 		kfree_sensitive(kex->mlkem_sk);
 		kex->mlkem_sk = NULL;
 		if (kex->ecdh) {
@@ -454,29 +439,15 @@ static void clear_kex(struct ceph_connection *con)
 	con->v2.kex_cnt = 0;
 }
 
-static bool kex_is_hybrid(int group)
-{
-	return group == CEPH_KEX_GROUP_SECP256R1MLKEM768 ||
-	       group == CEPH_KEX_GROUP_SECP384R1MLKEM1024;
-}
-
 /*
- * The hybrids of draft-ietf-tls-ecdhe-mlkem: P-256 + ML-KEM-768 and
- * P-384 + ML-KEM-1024.  A key share is the uncompressed ECDH point
- * (0x04 || X || Y) followed by the ML-KEM encapsulation key (client) or
- * ciphertext (server), and the shared secret is the ECDH secret (the X
- * coordinate) followed by the ML-KEM secret.
+ * SecP384r1MLKEM1024 of draft-ietf-tls-ecdhe-mlkem: P-384 + ML-KEM-1024.
+ * A key share is the uncompressed ECDH point (0x04 || X || Y) followed by
+ * the ML-KEM encapsulation key (client) or ciphertext (server), and the
+ * shared secret is the ECDH secret (the X coordinate) followed by the
+ * ML-KEM secret.
  */
-static int kex_ecdh_len(int group)  /* bytes of a coordinate */
-{
-	return group == CEPH_KEX_GROUP_SECP384R1MLKEM1024 ? 48 : 32;
-}
-
-static int kex_mlkem_ct_len(int group)
-{
-	return group == CEPH_KEX_GROUP_SECP384R1MLKEM1024 ?
-	       MLKEM1024_CIPHERTEXT_BYTES : MLKEM768_CIPHERTEXT_BYTES;
-}
+#define KEX_P384_LEN	48  /* bytes of a coordinate */
+#define KEX_POINT_LEN	(1 + 2 * KEX_P384_LEN)
 
 /*
  * Run one ECDH operation: generate our public key (peer == NULL) or
@@ -511,16 +482,14 @@ static int kex_ecdh_op(struct crypto_kpp *tfm, u8 *peer, int peer_len,
 	return ret;
 }
 
-/* a fresh ECDH key pair and ML-KEM key pair of a hybrid group */
-static int init_hybrid_kex(struct ceph_kex *kex, int group)
+/* a fresh P-384 key pair and ML-KEM-1024 key pair */
+static int init_hybrid_kex(struct ceph_kex *kex)
 {
-	const int clen = kex_ecdh_len(group);
 	struct ecdh params = {};  /* no key: generate a random one */
 	char buf[16];  /* the packed params, without a key */
 	int ret;
 
-	kex->ecdh = crypto_alloc_kpp(group == CEPH_KEX_GROUP_SECP384R1MLKEM1024 ?
-				     "ecdh-nist-p384" : "ecdh-nist-p256", 0, 0);
+	kex->ecdh = crypto_alloc_kpp("ecdh-nist-p384", 0, 0);
 	if (IS_ERR(kex->ecdh)) {
 		ret = PTR_ERR(kex->ecdh);
 		kex->ecdh = NULL;
@@ -538,37 +507,30 @@ static int init_hybrid_kex(struct ceph_kex *kex, int group)
 
 	/* the point, as 0x04 || X || Y, at the start of our key share */
 	kex->public[0] = 0x04;
-	ret = kex_ecdh_op(kex->ecdh, NULL, 0, kex->public + 1, 2 * clen);
+	ret = kex_ecdh_op(kex->ecdh, NULL, 0, kex->public + 1,
+			  2 * KEX_P384_LEN);
 	if (ret)
 		return ret;
 
-	if (group == CEPH_KEX_GROUP_SECP384R1MLKEM1024) {
-		kex->mlkem_sk = kmalloc(MLKEM1024_SECRET_KEY_BYTES, GFP_NOIO);
-		if (!kex->mlkem_sk)
-			return -ENOMEM;
-		return mlkem1024_keygen(kex->public + 1 + 2 * clen,
-					kex->mlkem_sk);
-	}
-	kex->mlkem_sk = kmalloc(MLKEM768_SECRET_KEY_BYTES, GFP_NOIO);
+	kex->mlkem_sk = kmalloc(MLKEM1024_SECRET_KEY_BYTES, GFP_NOIO);
 	if (!kex->mlkem_sk)
 		return -ENOMEM;
-	return mlkem768_keygen(kex->public + 1 + 2 * clen, kex->mlkem_sk);
+	return mlkem1024_keygen(kex->public + KEX_POINT_LEN, kex->mlkem_sk);
 }
 
 /*
- * The shared secret of a hybrid group: ECDH of our key and the server's
- * point, followed by the ML-KEM decapsulation of the server's ciphertext.
+ * The shared secret: ECDH of our key and the server's point, followed by
+ * the ML-KEM decapsulation of the server's ciphertext.
  */
 static int hybrid_shared_secret(struct ceph_kex *kex, const u8 *peer,
 				int peer_len, u8 *z, int *z_len)
 {
-	const int clen = kex_ecdh_len(kex->group);
-	const int point_len = 1 + 2 * clen;
-	const u8 *ct = peer + point_len;
+	const int clen = KEX_P384_LEN;
+	const u8 *ct = peer + KEX_POINT_LEN;
 	u8 *buf;
 	int ret;
 
-	if (peer_len != point_len + kex_mlkem_ct_len(kex->group) ||
+	if (peer_len != KEX_POINT_LEN + MLKEM1024_CIPHERTEXT_BYTES ||
 	    peer[0] != 0x04)
 		return -EINVAL;
 
@@ -586,10 +548,7 @@ static int hybrid_shared_secret(struct ceph_kex *kex, const u8 *peer,
 		 * rejection), and the connection fails the signature
 		 * check.
 		 */
-		if (kex->group == CEPH_KEX_GROUP_SECP384R1MLKEM1024)
-			ret = mlkem1024_decaps(z + clen, ct, kex->mlkem_sk);
-		else
-			ret = mlkem768_decaps(z + clen, ct, kex->mlkem_sk);
+		ret = mlkem1024_decaps(z + clen, ct, kex->mlkem_sk);
 	}
 	kfree_sensitive(buf);
 	if (!ret)
@@ -602,72 +561,24 @@ static int init_one_kex(struct ceph_kex *kex, int group)
 	unsigned int noio_flag;
 	int ret;
 
-	switch (group) {
-	case CEPH_KEX_GROUP_XWING:
-		kex->public_len = XWING_PUBLIC_KEY_BYTES;
-		break;
-	case CEPH_KEX_GROUP_MLKEM1024:
-		kex->public_len = MLKEM1024_PUBLIC_KEY_BYTES;
-		break;
-	case CEPH_KEX_GROUP_SECP256R1MLKEM768:
-		kex->public_len = 1 + 2 * 32 + MLKEM768_PUBLIC_KEY_BYTES;
-		break;
-	case CEPH_KEX_GROUP_SECP384R1MLKEM1024:
-		kex->public_len = 1 + 2 * 48 + MLKEM1024_PUBLIC_KEY_BYTES;
-		break;
-	default:
-		kex->public_len = CURVE25519_KEY_SIZE;
-		break;
-	}
+	kex->public_len = KEX_POINT_LEN + MLKEM1024_PUBLIC_KEY_BYTES;
 	kex->public = kmalloc(kex->public_len, GFP_NOIO);
 	if (!kex->public)
 		return -ENOMEM;
 	kex->group = group;
 
-	if (kex_is_hybrid(group)) {
-		/*
-		 * The crypto API and ML-KEM key generation allocate with
-		 * GFP_KERNEL.
-		 */
-		noio_flag = memalloc_noio_save();
-		ret = init_hybrid_kex(kex, group);
-		memalloc_noio_restore(noio_flag);
-		return ret;
-	}
-
-	if (group == CEPH_KEX_GROUP_MLKEM1024) {
-		kex->mlkem_sk = kmalloc(MLKEM1024_SECRET_KEY_BYTES, GFP_NOIO);
-		if (!kex->mlkem_sk)
-			return -ENOMEM;
-		/* mlkem1024_keygen() allocates with GFP_KERNEL */
-		noio_flag = memalloc_noio_save();
-		ret = mlkem1024_keygen(kex->public, kex->mlkem_sk);
-		memalloc_noio_restore(noio_flag);
-		return ret;
-	}
-
-	if (group == CEPH_KEX_GROUP_XWING) {
-		static_assert(XWING_SECRET_KEY_BYTES == CEPH_KEX_SECRET_LEN);
-		/* xwing_keygen() allocates with GFP_KERNEL */
-		noio_flag = memalloc_noio_save();
-		ret = xwing_keygen(kex->public, kex->secret);
-		memalloc_noio_restore(noio_flag);
-		return ret;
-	}
-
-	static_assert(CURVE25519_KEY_SIZE == CEPH_KEX_SECRET_LEN);
-	get_random_bytes(kex->secret, CURVE25519_KEY_SIZE);
-	curve25519_clamp_secret(kex->secret);
-	return curve25519_generate_public(kex->public, kex->secret) ? 0 : -EIO;
+	/* the crypto API and ML-KEM key generation allocate with GFP_KERNEL */
+	noio_flag = memalloc_noio_save();
+	ret = init_hybrid_kex(kex);
+	memalloc_noio_restore(noio_flag);
+	return ret;
 }
 
 /* a fresh key of every group in ms_pfs_groups, in order of preference */
 static int init_kex(struct ceph_connection *con)
 {
 	static const int groups[] = {
-		CEPH_KEX_GROUP_XWING, CEPH_KEX_GROUP_SECP384R1MLKEM1024,
-		CEPH_KEX_GROUP_MLKEM1024, CEPH_KEX_GROUP_SECP256R1MLKEM768,
-		CEPH_KEX_GROUP_X25519
+		CEPH_KEX_GROUP_SECP384R1MLKEM1024
 	};
 	unsigned int mask = from_msgr(con->msgr)->options->ms_pfs_groups;
 	int i, ret;
@@ -689,12 +600,7 @@ static int init_kex(struct ceph_connection *con)
 	return 0;
 }
 
-/*
- * The shared secret of our key and the server's key share: X25519 of
- * our private key and the server's public key, the X-Wing or
- * ML-KEM-1024 decapsulation of the server's ciphertext, or both parts
- * of a hybrid (see hybrid_shared_secret()).  Sets *z_len.
- */
+/* The shared secret of our key and the server's key share; sets *z_len. */
 static int kex_shared_secret(struct ceph_kex *kex, const u8 *peer,
 			     int peer_len, u8 z[CEPH_KEX_MAX_Z_LEN],
 			     int *z_len)
@@ -702,66 +608,26 @@ static int kex_shared_secret(struct ceph_kex *kex, const u8 *peer,
 	unsigned int noio_flag;
 	int ret;
 
-	*z_len = CEPH_KEX_SECRET_LEN;
-	switch (kex->group) {
-	case CEPH_KEX_GROUP_X25519:
-		if (peer_len != CURVE25519_KEY_SIZE)
-			return -EINVAL;
-		/* fails for a low-order peer key (all-zero shared secret) */
-		return curve25519(z, kex->secret, peer) ? 0 : -EINVAL;
-	case CEPH_KEX_GROUP_XWING:
-		static_assert(XWING_SHARED_SECRET_BYTES == CEPH_KEX_SECRET_LEN);
-		if (peer_len != XWING_CIPHERTEXT_BYTES)
-			return -EINVAL;
-		/*
-		 * A bad ciphertext gives a pseudorandom secret (implicit
-		 * rejection), and the connection fails the signature
-		 * check.
-		 */
-		noio_flag = memalloc_noio_save();
-		ret = xwing_decaps(z, peer, kex->secret);
-		memalloc_noio_restore(noio_flag);
-		return ret;
-	case CEPH_KEX_GROUP_MLKEM1024:
-		static_assert(MLKEM_SHARED_SECRET_BYTES == CEPH_KEX_SECRET_LEN);
-		if (peer_len != MLKEM1024_CIPHERTEXT_BYTES)
-			return -EINVAL;
-		/* a bad ciphertext gives a pseudorandom secret, as above */
-		noio_flag = memalloc_noio_save();
-		ret = mlkem1024_decaps(z, peer, kex->mlkem_sk);
-		memalloc_noio_restore(noio_flag);
-		return ret;
-	case CEPH_KEX_GROUP_SECP256R1MLKEM768:
-	case CEPH_KEX_GROUP_SECP384R1MLKEM1024:
-		static_assert(48 + MLKEM_SHARED_SECRET_BYTES ==
-			      CEPH_KEX_MAX_Z_LEN);
-		/* the crypto API and ML-KEM allocate with GFP_KERNEL */
-		noio_flag = memalloc_noio_save();
-		ret = hybrid_shared_secret(kex, peer, peer_len, z, z_len);
-		memalloc_noio_restore(noio_flag);
-		return ret;
-	default:
+	if (kex->group != CEPH_KEX_GROUP_SECP384R1MLKEM1024)
 		return -EINVAL;
-	}
+	static_assert(KEX_P384_LEN + MLKEM_SHARED_SECRET_BYTES ==
+		      CEPH_KEX_MAX_Z_LEN);
+	/* the crypto API and ML-KEM allocate with GFP_KERNEL */
+	noio_flag = memalloc_noio_save();
+	ret = hybrid_shared_secret(kex, peer, peer_len, z, z_len);
+	memalloc_noio_restore(noio_flag);
+	return ret;
 }
 
 /*
- * Whether the key exchange of this group uses SHA-384, else SHA-256: the
- * hash of the ETSI TS 103 744 parameter set for the hybrids
- * (HKDFwSHA256_P256_ML-KEM-768, HKDFwSHA384_P384_ML-KEM-1024), and for
- * the other groups SHA-384 in secure-aes256 mode and SHA-256 in secure
- * mode.
+ * Whether the key exchange of this group uses SHA-384, else SHA-256:
+ * SecP384r1MLKEM1024 always uses SHA-384, the hash of its ETSI TS 103 744
+ * parameter set HKDFwSHA384_P384_ML-KEM-1024.
  */
 static bool kex_sha384(struct ceph_connection *con, int group)
 {
-	switch (group) {
-	case CEPH_KEX_GROUP_SECP256R1MLKEM768:
-		return false;
-	case CEPH_KEX_GROUP_SECP384R1MLKEM1024:
-		return true;
-	default:
-		return con->v2.con_mode == CEPH_CON_MODE_SECURE_AES256;
-	}
+	return group == CEPH_KEX_GROUP_SECP384R1MLKEM1024 ||
+	       con->v2.con_mode == CEPH_CON_MODE_SECURE_AES256;
 }
 
 /*
@@ -890,9 +756,8 @@ static int kex_catkdf(bool sha384, int group, const u8 *z, int z_len,
 /*
  * Mix the key exchange shared secret Z into the connection secret (see
  * kex_catkdf()).  A is our (the client's) key share of the group the
- * server picked and B the server's: the X25519 public keys, the X-Wing
- * or ML-KEM-1024 public key and ciphertext, or the points and ML-KEM
- * key and ciphertext of a hybrid.  The ephemeral private keys and Z are
+ * server picked and B the server's: the points and the ML-KEM key and
+ * ciphertext.  The ephemeral private keys and Z are
  * wiped afterwards, so a later compromise of the CephX keys does not
  * reveal the stream key.
  */

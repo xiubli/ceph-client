@@ -54,8 +54,7 @@ enum {
 	CEPH_MS_PFS_REQUIRE,	/* refuse secure connections without it */
 };
 
-#define CEPH_MS_PFS_GROUPS_DEFAULT \
-	(BIT(CEPH_KEX_GROUP_XWING) | BIT(CEPH_KEX_GROUP_X25519))
+#define CEPH_MS_PFS_GROUPS_DEFAULT BIT(CEPH_KEX_GROUP_SECP384R1MLKEM1024)
 
 struct ceph_options {
 	int flags;

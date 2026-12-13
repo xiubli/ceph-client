@@ -305,11 +305,7 @@ static const struct {
 	const char *name;
 	int group;
 } ceph_kex_group_names[] = {
-	{ "xwing",	CEPH_KEX_GROUP_XWING },
 	{ "secp384r1mlkem1024", CEPH_KEX_GROUP_SECP384R1MLKEM1024 },
-	{ "mlkem1024",	CEPH_KEX_GROUP_MLKEM1024 },
-	{ "secp256r1mlkem768", CEPH_KEX_GROUP_SECP256R1MLKEM768 },
-	{ "x25519",	CEPH_KEX_GROUP_X25519 },
 };
 
 /* a ':'-separated list of key exchange groups */
@@ -1005,5 +1001,5 @@ MODULE_AUTHOR("Yehuda Sadeh <yehuda@hq.newdream.net>");
 MODULE_AUTHOR("Patience Warnick <patience@newdream.net>");
 MODULE_DESCRIPTION("Ceph core library");
 MODULE_LICENSE("GPL");
-/* ML-KEM-768 and ML-KEM-1024 for the key exchange groups */
+/* ML-KEM-1024 for the key exchange */
 MODULE_IMPORT_NS("CRYPTO_INTERNAL");
